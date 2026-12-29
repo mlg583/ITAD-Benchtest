@@ -1,4 +1,4 @@
-# ITAD bench check | Windows PowerShell 5.1 | Revision 84
+# ITAD bench check | Windows PowerShell 5.1 | Revision 85
 & {
     $ErrorActionPreference = 'Stop'
     function Get-StorageLabel {
@@ -160,6 +160,7 @@
         if ($Checks.Management.State -ne 'OK') {return New-ItadRecommendation 'Management' 'R' '[R] Recheck local management; if still inconclusive, [U] save ZIP for lead review.'}
         if (-not (Test-AutopilotPass $a)) {
             if ($a.InOobe -eq $false) {return New-ItadRecommendation 'SetupContext' 'U' 'Autopilot unresolved outside confirmed OOBE. [U] Save ZIP and arrange a connected setup retest with your lead.'}
+            if ($a.Evidence.OobeRoute.Kind -eq 'ZdpResume') {return New-ItadRecommendation 'OobeResume' 'B' 'Setup resumed after updates. [B] Restart connected and retest; if no fresh lookup, [U] save ZIP and refer to your lead.'}
             if ($a.Detail -match 'download failed|failed \(826\)|network|connectivity|no active physical') {return New-ItadRecommendation 'AutopilotNetwork' 'N' '[N] Check network/time, ensure Ethernet is online, then [R] recheck; restart connected if still unresolved.'}
             return New-ItadRecommendation 'AutopilotPending' 'R' 'Connect Ethernet, allow the lookup to finish, then [R] recheck. If still held, restart connected and save ZIP for your lead.'
         }
@@ -184,7 +185,7 @@
         }
     }
     function Show-ItadBench([switch]$Full) {
-        Show-ItadSection 'ITAD  /  BENCH QA    r84'
+        Show-ItadSection 'ITAD  /  BENCH QA    r85'
         $reasons=@()
         if (@($qaSession.SkippedChecks).Count) {$reasons+='Skipped checks'}
         if ($platformCheck.State -eq 'RECHECK' -or $qaSession.ImageConcern) {$reasons+='Windows health'}
@@ -303,7 +304,7 @@
         } finally {if ($worker) {Remove-Job $worker -Force -ErrorAction SilentlyContinue}}
     }
     function Read-ItadApStage($Boot,[switch]$Diagnostic) {
-        $fns='Result','Get-Autopilot','Read-ApDecision','Get-ApTransition','Test-FreshEvent','Test-ServiceOutcome','Update-DdsEvidence','Test-EmptyDds','Get-OobeLabel','Test-AutopilotPass','Test-DdsTenantConflict','Get-DdsTenantConflict','Get-BenchAutopilot','Get-ItadObservation','Get-ItadFlags','Add-ItadTrace','Get-ItadLookupClues','Get-ItadErrorCodes','Get-DdsCacheNote'
+        $fns='Result','Get-Autopilot','Read-ApDecision','Get-ApTransition','Test-FreshEvent','Test-ServiceOutcome','Update-DdsEvidence','Test-EmptyDds','Get-OobeLabel','Test-AutopilotPass','Test-DdsTenantConflict','Get-DdsTenantConflict','Get-BenchAutopilot','Get-ItadObservation','Get-ItadFlags','Add-ItadTrace','Get-ItadLookupClues','Get-ItadErrorCodes','Get-DdsCacheNote','Get-ItadOobeRouteSignal'
         $reply=Invoke-ItadReadStage 'Autopilot evidence' 15 $fns {
             $apBookmark=$data.ApBookmark;$shellBookmark=$data.ShellBookmark;$shellLog=$data.ShellLog
             $flow=@{Start=$data.Flow.Start;Evidence=$data.Flow.Evidence}
@@ -702,6 +703,13 @@ SLClose(context);
         return ($body -match $Pattern)
     }
     function Update-DdsEvidence($Evidence,$Event) {
+        if ($Event.Id -eq 702) {
+            if ($Evidence.Empty -and $Event.RecordId -gt $Evidence.Empty -and -not $Evidence.Complete -and
+                $Event.Message -match '(?i)saved the new profile to.*AutopilotDDSZTDFile\.json') {
+                $Evidence.Saved=$Event.RecordId
+            }
+            return
+        }
         $signal=switch ($Event.Id) {
             704 {if ($Event.Message -match 'retrieved an empty profile for DdsZtdPolicyManager\b') {'Empty'}}
             153 {
@@ -715,15 +723,24 @@ SLClose(context);
             {$_ -in 111,160,163,171,172,314,705,753,809,908} {$Evidence.Clear()}
         }
         if (-not $signal) {return}
+        # Initial 153 NotProvisioned / 170 Complete can precede the actual lookup.
+        # Only a DDS-specific empty reply starts this candidate negative sequence.
+        if ($signal -eq 'Empty') {$Evidence.Clear()}
+        elseif (-not $Evidence.Empty) {return}
+        if ($signal -eq 'Complete' -and (-not $Evidence.Retrieved -or -not $Evidence.NotProvisioned)) {return}
         $activity=[string]$Event.ActivityId
         if (-not $activity -or $activity -eq [string][guid]::Empty) {$activity='unattributed'}
         if (-not $Evidence.ContainsKey('Activity')) {$Evidence.Activity=$activity}
         elseif ($Evidence.Activity -ne $activity) {$Evidence.Ambiguous=$true}
-        $Evidence[$signal]=$Event.RecordId
+        # Keep the first qualifying record for each stage; later repeated terminal
+        # state notifications do not erase a completed lookup.
+        if (-not $Evidence.ContainsKey($signal)) {$Evidence[$signal]=$Event.RecordId}
     }
     function Test-EmptyDds($Evidence) {
         return ($Evidence.Empty -and $Evidence.NotProvisioned -and $Evidence.Retrieved -and
-        $Evidence.Complete -and -not $Evidence.Ambiguous)
+        $Evidence.Complete -and -not $Evidence.Ambiguous -and
+        $Evidence.Empty -lt $Evidence.Retrieved -and $Evidence.Empty -lt $Evidence.NotProvisioned -and
+        $Evidence.Retrieved -lt $Evidence.Complete -and $Evidence.NotProvisioned -lt $Evidence.Complete)
     }
     function Get-DdsCacheNote($File) {
         # Local inventory only. Cache age, identifiers and flags cannot grant a verdict.
@@ -1026,7 +1043,7 @@ SLClose(context);
             }
         }
         $log = 'Microsoft-Windows-ModernDeployment-Diagnostics-Provider/Autopilot'
-        $events = @(Get-WinEvent -FilterHashtable @{LogName=$log;Id=160,111,153,161,162,163,170,171,172,314,704,705,753,807,809,815,826,908} -MaxEvents 160 -ErrorAction SilentlyContinue -ErrorVariable apReadErrors)
+        $events = @(Get-WinEvent -FilterHashtable @{LogName=$log;Id=160,111,153,161,162,163,170,171,172,314,702,704,705,753,807,809,815,826,908} -MaxEvents 160 -ErrorAction SilentlyContinue -ErrorVariable apReadErrors)
         if ($events.Count -eq 160 -and $Boot) {
             $older=Get-WinEvent -FilterHashtable @{LogName=$log;Id=111,153,163,171,172,809,908;StartTime=$Boot} -ErrorAction SilentlyContinue
             $older=@($older | Where-Object {$_ -and ($_.Id -ne 153 -or (Get-ApTransition $_) -eq 'Available')})
@@ -1168,12 +1185,14 @@ SLClose(context);
         }
         if ($emptyConfirmed -and $outcome.State -eq 'RECHECK' -and -not $tenantHint) {
             $outcome=Result 'EXPECTED' "$scope | Personal setup likely. DDS #$($dds.Empty) empty, retrieval OK, not provisioned, complete. Cloud release unverified."
+            if ($dds.Saved) {$outcome.Detail+=" DDS save #$($dds.Saved)."}
             if ($dds.Activity -eq 'unattributed') {$outcome.Detail+=' No activity ID.'}
             if ($lastFresh.Id -eq 162) {$outcome.Detail+=' 162: no new lookup.'}
         }
         if ($attestationRecord -and (-not $retryStart -or $retryStart -le $attestationRecord) -and $outcome.State -in 'OK','EXPECTED','RECHECK') {
             $outcome=Result RECHECK "TPM/profile availability failure (171/172, record $attestationRecord); restart connected if still unresolved. Fresh acquisition required."
         }
+        $oobeRoute=$null
         if ($outcome.State -in 'RECHECK','OK','EXPECTED') {
             $namingSeen=$false
             $earlyHint=$false
@@ -1181,10 +1200,12 @@ SLClose(context);
             $shell=Get-WinEvent -LogName $shellLog -MaxEvents 160 -ErrorAction SilentlyContinue
             $named="*[EventData[Data='CommercialOOBE_Autopilot_Profile_Available' or Data='CommercialOOBE_Autopilot_Profile_Unavailable' or Data='DeviceNamingDebug']]"
             $namedEvents=Get-WinEvent -LogName $shellLog -FilterXPath $named -MaxEvents 32 -ErrorAction SilentlyContinue
-            $shell=@(@($shell) + @($namedEvents) | Where-Object {$_} | Sort-Object RecordId -Descending -Unique)
+            $routeEvents=Get-WinEvent -LogName $shellLog -FilterXPath "*[EventData[Data='AutoPilotPrefetch' or Data='AppResuming']]" -MaxEvents 24 -ErrorAction SilentlyContinue
+            $shell=@(@($shell) + @($namedEvents) + @($routeEvents) | Where-Object {$_} | Sort-Object RecordId -Descending -Unique)
             foreach ($entry in $shell) {
                 if (-not (Test-FreshEvent $entry $shellBookmark $Boot)) {continue}
                 $payload=($entry.Properties | ForEach-Object {$_.Value}) -join ' '
+                if (-not $oobeRoute) {$oobeRoute=Get-ItadOobeRouteSignal $entry}
                 if ($payload -match 'CommercialOOBE_Autopilot_Profile_Available') {
                     return Result 'HOLD' 'OOBE detected an organization profile.'
                 }
@@ -1200,6 +1221,7 @@ SLClose(context);
                 }
             }
             if ($outcome.State -eq 'RECHECK') {
+                if ($oobeRoute.Kind -eq 'ZdpResume') {$outcome.Detail+=' OOBE resumed after updates; fresh DDS lookup not confirmed.'}
                 if ($noProfileSeen) {$outcome.Detail+=' OOBE reports no profile; this does not confirm a negative cloud lookup.'}
                 elseif ($earlyHint -and -not $tenantHint) {$outcome.Detail+=' OOBE allows personal accounts; cloud lookup still unconfirmed.'}
             }
@@ -1228,6 +1250,9 @@ SLClose(context);
         if ($outcome.State -eq 'EXPECTED' -and $olderPositive.Count) {
             $outcome=Result REVIEW "Earlier positive Autopilot evidence (record $($olderPositive[-1].Record)) conflicts with empty DDS. Verify cloud release or stale image."
         }
+        if ($dds.Empty -and -not $completeSet -and $outcome.State -eq 'RECHECK') {
+            $outcome.Detail+=" Empty DDS #$($dds.Empty) lacks an ordered retrieval/state/completion sequence."
+        }
         if ($completeSet -and -not $previousFresh -and $outcome.State -eq 'RECHECK') {
             $outcome.Detail="Time unverified | Empty DDS #$($dds.Empty), retrieval OK, not provisioned, complete. Check UTC and retest online. "+$outcome.Detail
         }
@@ -1235,7 +1260,8 @@ SLClose(context);
         $outcome | Add-Member NoteProperty Evidence ([pscustomobject]@{
             ServiceOutcomeRecord=$(if ($outcome.State -eq 'OK') {$serviceOutcomeRecord} else {$null})
             DdsScope=$scope
-            DdsRecords=[pscustomobject]@{Empty=$dds.Empty;Retrieved=$dds.Retrieved;NotProvisioned=$dds.NotProvisioned;Complete=$dds.Complete;Mixed=[bool]$dds.Ambiguous;HasActivity=[bool]($dds.Activity -and $dds.Activity -ne 'unattributed')}
+            OobeRoute=$oobeRoute
+            DdsRecords=[pscustomobject]@{Empty=$dds.Empty;Saved=$dds.Saved;Retrieved=$dds.Retrieved;NotProvisioned=$dds.NotProvisioned;Complete=$dds.Complete;Ordered=[bool]$completeSet;Mixed=[bool]$dds.Ambiguous;HasActivity=[bool]($dds.Activity -and $dds.Activity -ne 'unattributed')}
             AttestationRecord=$attestationRecord
             HistoricalPositive=$olderPositive
             LastEvent=$(if ($lastFresh) {$lastFresh.Id} else {$null})
@@ -1713,8 +1739,17 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         }
         [ordered]@{Registry=@($keys);Profiles=@($cache);UtcOffsetMinutes=[datetimeoffset]::Now.Offset.TotalMinutes}
     }
+    function Get-ItadOobeRouteSignal($Event) {
+        $values=@($Event.Properties | ForEach-Object {[string]$_.Value})
+        $kind=$null
+        if ($Event.Id -eq 62404 -and $values -contains 'AutoPilotPrefetch') {$kind='Prefetch'}
+        elseif ($Event.Id -eq 62403 -and $values -contains 'AppResuming' -and $values -contains 'OobeWirelessAfterZDPReboot') {$kind='ZdpResume'}
+        if ($kind) {return [pscustomobject]@{Kind=$kind;Record=$Event.RecordId}}
+    }
     function Get-ItadShellHints([string]$Text) {
         if ($Text -match 'AutoPilotPrefetch') {'prefetch'}
+        if ($Text -match 'AppResuming' -and $Text -match 'OobeWirelessAfterZDPReboot') {'ZDP-resume'}
+        if ($Text -match 'CommercialOOBE_AutopilotPreFetch_PolicyCache_(Started|Cleared|Returned|Success)') {"prefetch-$($Matches[1])"}
         if ($Text -match 'populateAutoPilotPolicy') {'populate'}
         if ($Text -match '0x800705B4') {'0x800705B4'}
         if ($Text -match 'CommercialOOBE_Autopilot_Profile_Available') {'profile+'}
@@ -1770,7 +1805,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $ev=$Meta.AutopilotEvidence
         $mask=Convert-ItadMask $diag.CloudAssignedOobeConfig
         $lines=[Collections.Generic.List[string]]::new()
-        $lines.Add("AP84 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
+        $lines.Add("AP85 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
         $lines.Add("UTC $(Format-ItadTime $Meta.CaptureUtc) boot $(Format-ItadTime $Meta.LastBootUtc) tz=$($State.UtcOffsetMinutes)m W32=$Service")
         if ($Meta.Clock) {
             $c=$Meta.Clock
@@ -1801,6 +1836,11 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             $lines.Add("TPM $($tpmCheck.State) ready=$($tpmCheck.Evidence.TpmReady) spec=$($tpmCheck.Evidence.SpecVersion) | FW $($firmware.State) APersist=$($firmware.Absolute.Activation) AMT=$($firmware.AMT.State)")
         }
         $lines.Add("QA last=$(Get-ItadField $ev LastEvent)#$(Get-ItadField $ev LastRecord) empty#$(Get-ItadField $ev EmptyDdsRecord) fail#$(Get-ItadField $ev FailureRecord) clock#$(Get-ItadField $ev ClockRecord) launch#$(Get-ItadField $Meta ApBookmark)")
+        if ($ev.DdsRecords) {
+            $d=$ev.DdsRecords
+            $lines.Add("DDS ordered=$($d.Ordered) E#$($d.Empty) S#$($d.Saved) R#$($d.Retrieved) N#$($d.NotProvisioned) C#$($d.Complete)")
+        }
+        if ($ev.OobeRoute) {$lines.Add("Shell path $($ev.OobeRoute.Kind) #$($ev.OobeRoute.Record) (observed)")}
         $jumps=@()
         for ($i=1;$i -lt $all.Count;$i++) {
             $delta=([datetimeoffset]$all[$i].Utc - [datetimeoffset]$all[$i-1].Utc).TotalSeconds
@@ -1894,7 +1934,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                     $display=@($display | Select-Object -First $head)+@($display | Select-Object -Last ($limit-$head))
                 }
                 foreach ($line in $display) {
-                    $color=if ($line -match '^AP84|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
+                    $color=if ($line -match '^AP85|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
                     if ($line.Length -gt $screenWidth) {$line=$line.Substring(0,$screenWidth-3)+'...'}
                     Write-Host $line -ForegroundColor $color
                 }
@@ -2068,14 +2108,14 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             $summary=[ordered]@{
                 RecommendedAction=(Get-ItadCurrentRecommendation $DecisionAp $DecisionPass);AutopilotHistory=$apHistory
                 FormFactor=$shape;Firmware=$firmware;TPM=$tpmCheck
-                Schema=2;Revision='1.0.42-r84';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
+                Schema=2;Revision='1.0.43-r85';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
                 Session=$qaSession.Id;Export=$qaSession.Exports;StartedUtc=$qaSession.Start;CaptureUtc=$stamp.ToString('o');Stage=$Stage;Verdict=$verdict;Storage=[regex]::Match([string]$inventory.Detail,'[0-9,.]+ GiB storage').Value
                 LastBootUtc=$(if ($os.LastBootUpTime) {$os.LastBootUpTime.ToUniversalTime().ToString('o')} else {$null})
                 Checks=$checks;SkippedChecks=@($qaSession.SkippedChecks);Oobe=$DecisionAp.InOobe;PersonalScreenObserved=[bool]$flow.Evidence;AutopilotEvidence=$DecisionAp.Evidence;LocalManagement=$management.Evidence;WifiEvidence=$w.Evidence
                 Clock=$qaSession.Clock;ApBookmark=$apBookmark;ShellBookmark=$shellBookmark;Events=$coverage;TraceErrors=$qaSession.Errors;DriverRestart=[bool]$benchDriverRestart
                 Scope='Local bench evidence only. Cloud deregistration and shipment are unverified. Times use the device clock.'
             }
-            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r84","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
+            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r85","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
             $notes+="NEXT | $($summary.RecommendedAction.Text)"
             if ($apHistory.FirstPositive) {$notes+="First retained positive AP evidence: record #$($apHistory.FirstPositive.Record), event $($apHistory.FirstPositive.Event), $($apHistory.FirstPositive.Utc) (device clock)."}
             $notes+="AP history: $($apHistory.Retained) retained; $($apHistory.PositiveEvidenceCount) positive indicators; Tag empty $($apHistory.TagEmptyCount); DDS empty $($apHistory.DdsEmptyCount)."
@@ -2143,7 +2183,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $safeSerial=[regex]::Replace($BiosSerial,'[^A-Za-z0-9_-]','_')
         $safeSerial=$safeSerial.Substring(0,[Math]::Min($safeSerial.Length,64))
         $receipt=[ordered]@{
-            Schema=1; Revision='1.0.42-r84'; Utc=[datetime]::UtcNow.ToString('o')
+            Schema=1; Revision='1.0.43-r85'; Utc=[datetime]::UtcNow.ToString('o')
             Serial=$BiosSerial; Model=$SystemModel; OsBuild=$OsBuild
             LastBootUtc=$(if ($Boot) {$Boot.ToUniversalTime().ToString('o')} else {$null})
             Stage=$Stage; SkippedChecks=@($qaSession.SkippedChecks); Verdict=$(if ($Pass) {'PASS'} else {'HOLD'})
@@ -3617,7 +3657,7 @@ public sealed class WuCallback71 : IWuCallback71 {
             $row.RebootRequester='other/unknown'
             try {
                 $request=[string]$Event.Properties[0].Value
-                if ($request -match '(?i)\b(shutdown|svchost|MoUsoCoreWorker|UsoClient|oobe|msoobe|CloudExperienceHostBroker|CloudExperienceHost|RuntimeBroker|winlogon|setuphost|setup|TiWorker|TrustedInstaller|windeploy)\.exe\b') {$row.RebootRequester=$Matches[1]+'.exe'}
+                if ($request -match '(?i)\b(shutdown|Explorer|svchost|MoUsoCoreWorker|UsoClient|oobe|msoobe|CloudExperienceHostBroker|CloudExperienceHost|RuntimeBroker|winlogon|setuphost|setup|TiWorker|TrustedInstaller|windeploy)\.exe\b') {$row.RebootRequester=$Matches[1]+'.exe'}
                 $row.ReasonCodes=@(Get-ItadErrorCodes ((@($Event.Properties | ForEach-Object {$_.Value})) -join ' '))
                 if ($msg -match '(?i)shutdown type:\s*(restart|shutdown|power off)') {$row.RebootType=$Matches[1]}
             } catch {}
@@ -3839,15 +3879,18 @@ public sealed class WuCallback71 : IWuCallback71 {
     function Add-OobeTraceMarker($Root,$Page,$Kind='Page') {
         Add-OobeTraceRow $Root 'markers.jsonl' @{Utc=[datetime]::UtcNow.ToString('o');Kind=$Kind;Page=$Page}
     }
-    function Read-OobeTracePage {
+    function Read-OobeTracePage([switch]$NetworkMarker) {
         Write-Host '  1 Region / keyboard    2 Network    3 Checking for updates'
         Write-Host '  4 Name your PC         5 Setup type (personal/work)    6 Personal Microsoft sign-in'
         Write-Host '  7 Organization / school sign-in    8 Error / other    9 Restart observed'
-        $page=Read-Host '  Page (Enter = cancel)'
+        if ($NetworkMarker) {Write-Host '  10 Ethernet connected    11 Ethernet disconnected (mark just after action)'}
+        $page=Read-Host '  Page / marker (Enter = cancel)'
         switch ($page) {
             '1' {'RegionKeyboard'} '2' {'Network'} '3' {'CheckingUpdates'} '4' {'DeviceName'}
             '5' {'SetupType'} '6' {'PersonalMicrosoftSignIn'} '7' {'OrganizationSignIn'}
             '8' {'OtherOrError'} '9' {'RestartObserved'}
+            '10' {if ($NetworkMarker) {'EthernetConnected'}}
+            '11' {if ($NetworkMarker) {'EthernetDisconnected'}}
         }
     }
     function Clear-OobeTraceLocal($Root) {
@@ -3870,7 +3913,7 @@ public sealed class WuCallback71 : IWuCallback71 {
         $tag=$tag.Substring(0,[Math]::Min(64,$tag.Length))
         $base='{0}_OOBE_TRACE_{1}_{2}_{3}' -f $tag,$stamp.ToString('yyyyMMdd_HHmmssZ'),$Meta.Id.Substring(0,12),([guid]::NewGuid().ToString('N').Substring(0,6))
         $readme=@"
-ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r84
+ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r85
 This is diagnostic evidence, not a QA pass or cloud release certificate.
 Order within one event channel by Epoch and Record, not UTC.
 Within a segment use ElapsedMs. Across segments compare boot, event records and manual markers.
@@ -3893,7 +3936,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
             $root=Get-OobeTraceRoot
             while ($true) {
                 $meta=Read-OobeTraceJson $root 'meta.json'
-                Show-ItadSection 'OOBE TRACE / LAB MODE r84'
+                Show-ItadSection 'OOBE TRACE / LAB MODE r85'
                 Write-Host '  Observe setup normally. This does not run activation, sync time, or change provisioning.'
                 if (-not $meta) {
                     Write-Host '  [S] Start from current screen    [Enter] Exit'
@@ -3904,7 +3947,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     $full=(Read-Host '  Full forensic capture? [Y/n]') -ne 'n'
                     if ([IO.Directory]::Exists($root) -and @([IO.Directory]::EnumerateFileSystemEntries($root)).Count) {throw 'Existing incomplete trace folder; inspect before starting another.'}
                     [void][IO.Directory]::CreateDirectory($root)
-                    $meta=[ordered]@{Schema=1;Revision='r84';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
+                    $meta=[ordered]@{Schema=1;Revision='r85';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'meta.json')) $meta
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'navigation.json')) (Get-OobeTraceNavigation)
                     Add-OobeTraceMarker $root 'Start' 'Start'
@@ -3920,7 +3963,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                 $hb=Read-OobeTraceJson $root 'heartbeat.json'
                 Write-Host ("  S/N {0} | {1} | {2:N2} MiB | {3}" -f $meta.Serial,$meta.Id.Substring(0,8),((Get-OobeTraceBytes $root)/1MB),$(if ($running) {'RUNNING'} else {'STOPPED / RESUME AVAILABLE'}))
                 if ($hb) {Write-Host "  Last recorder: $($hb.State)  $($hb.Utc)"}
-                Write-Host '  [R] Resume / catch up  [M] Mark visible page  [P] Pause  [F] Finish + USB'
+                Write-Host '  [R] Resume / catch up  [M] Mark page / Ethernet  [P] Pause  [F] Finish + USB'
                 Write-Host '  [X] Discard trace  [Enter] Exit menu (recorder continues if running)'
                 switch ((Read-Host '  Choice').ToUpperInvariant()) {
                     'R' {
@@ -3937,7 +3980,14 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                             Write-Host '  Press Enter to return to OOBE.'
                         } else {Write-Host '  Already recording.'}
                     }
-                    'M' {$page=Read-OobeTracePage;if ($page) {Add-OobeTraceMarker $root $page;Write-Host "  Recorded: $page"}}
+                    'M' {
+                        $page=Read-OobeTracePage -NetworkMarker
+                        if ($page) {
+                            $kind=if ($page -in 'EthernetConnected','EthernetDisconnected') {'NetworkChange'} else {'Page'}
+                            Add-OobeTraceMarker $root $page $kind
+                            Write-Host "  Recorded: $page"
+                        }
+                    }
                     'P' {if (Stop-OobeTraceWorker $root) {Add-OobeTraceMarker $root 'Pause' 'Pause';Write-Host '  Paused. Data retained.'} else {Write-Host '  Waiting for recorder to stop; try again.' -ForegroundColor Yellow}}
                     'F' {
                         $page=Read-OobeTracePage
@@ -4007,7 +4057,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
     $inventory=$null
     $shape=[pscustomobject]@{Kind='Unknown';Portable=$false}
     $managementWorker=$null
-    Write-Host '  ITAD  /  BENCH QA    1.0.42 (r84)    Checking hardware and setup...' -ForegroundColor Cyan
+    Write-Host '  ITAD  /  BENCH QA    1.0.43 (r85)    Checking hardware and setup...' -ForegroundColor Cyan
     try {
         while ($true) {
             $qaSession.SkippedChecks=@()
