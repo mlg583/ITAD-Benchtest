@@ -1,0 +1,52 @@
+name: Windows PowerShell 5.1 syntax check
+
+on:
+  push:
+    paths:
+      - '**/*.ps1'
+      - '.github/workflows/itad-powershell51.yml'
+  pull_request:
+    paths:
+      - '**/*.ps1'
+      - '.github/workflows/itad-powershell51.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parse:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse scripts without executing them
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw "Expected Windows PowerShell 5.1; got $($PSVersionTable.PSVersion)"
+          }
+          $files = @(Get-ChildItem -Path . -Recurse -File -Filter '*.ps1' | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' })
+          if (-not $files.Count) { throw 'No PowerShell scripts found' }
+          $failed = $false
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            try {
+              # ParseInput mirrors the remote-script launch path without running it.
+              $source = [System.IO.File]::ReadAllText($file.FullName)
+              [void][System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
+              if ($errors.Count) {
+                $failed = $true
+                foreach ($err in $errors) {
+                  Write-Host "$($file.Name):$($err.Extent.StartLineNumber):$($err.Extent.StartColumnNumber) $($err.Message)" -ForegroundColor Red
+                }
+              } else {
+                Write-Host "PASS: $($file.Name)"
+              }
+            } catch {
+              $failed = $true
+              Write-Host "$($file.Name): $($_.Exception.Message)" -ForegroundColor Red
+            }
+          }
+          if ($failed) { exit 1 }
