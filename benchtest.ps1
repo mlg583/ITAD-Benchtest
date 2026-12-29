@@ -1,4 +1,4 @@
-# ITAD bench check | Windows PowerShell 5.1 | Revision 82
+# ITAD bench check | Windows PowerShell 5.1 | Revision 83
 & {
     $ErrorActionPreference = 'Stop'
     function Get-StorageLabel {
@@ -184,7 +184,7 @@
         }
     }
     function Show-ItadBench([switch]$Full) {
-        Show-ItadSection 'ITAD  /  BENCH QA    r82'
+        Show-ItadSection 'ITAD  /  BENCH QA    r83'
         $reasons=@()
         if (@($qaSession.SkippedChecks).Count) {$reasons+='Skipped checks'}
         if ($platformCheck.State -eq 'RECHECK' -or $qaSession.ImageConcern) {$reasons+='Windows health'}
@@ -639,7 +639,7 @@
             return $decision
         } catch {
             $code='0x{0:X8}' -f [int]$_.Exception.GetBaseException().HResult
-            Add-ItadTrace LicenseQuery @{Method=$method;Query=if ($_.Exception.Message -match 'aborted') {'Aborted'} elseif ($_.Exception.Message -match 'timed out') {'Timeout'} else {'Failed'};Code=$code;Seconds=[math]::Round($timer.Elapsed.TotalSeconds,1)}
+            Add-ItadTrace LicenseQuery @{Method=$method;Query=$(if ($_.Exception.Message -match 'aborted') {'Aborted'} elseif ($_.Exception.Message -match 'timed out') {'Timeout'} else {'Failed'});Code=$code;Seconds=[math]::Round($timer.Elapsed.TotalSeconds,1)}
             throw
         } finally {if ($job) {Remove-Job $job -Force -ErrorAction SilentlyContinue}}
     }
@@ -793,7 +793,7 @@ SLClose(context);
         $key="$Namespace\$Class"
         try {
             $items=@(Get-CimInstance -Namespace $Namespace -ClassName $Class -OperationTimeoutSec 3 -ErrorAction Stop)
-            $fwSources[$key]=@{State=if ($items.Count) {'Reported'} else {'Empty'};Count=$items.Count}
+            $fwSources[$key]=@{State=$(if ($items.Count) {'Reported'} else {'Empty'});Count=$items.Count}
             $items
         } catch {
             $fwErrors.Add($Class)
@@ -1233,16 +1233,16 @@ SLClose(context);
         }
         # Non-sensitive evidence identifiers for an optional QA receipt.
         $outcome | Add-Member NoteProperty Evidence ([pscustomobject]@{
-            ServiceOutcomeRecord=if ($outcome.State -eq 'OK') {$serviceOutcomeRecord} else {$null}
+            ServiceOutcomeRecord=$(if ($outcome.State -eq 'OK') {$serviceOutcomeRecord} else {$null})
             DdsScope=$scope
             DdsRecords=[pscustomobject]@{Empty=$dds.Empty;Retrieved=$dds.Retrieved;NotProvisioned=$dds.NotProvisioned;Complete=$dds.Complete;Mixed=[bool]$dds.Ambiguous;HasActivity=[bool]($dds.Activity -and $dds.Activity -ne 'unattributed')}
             AttestationRecord=$attestationRecord
             HistoricalPositive=$olderPositive
-            LastEvent=if ($lastFresh) {$lastFresh.Id} else {$null}
-            LastRecord=if ($lastFresh) {$lastFresh.RecordId} else {$null}
-            EmptyDdsRecord=if ($emptyConfirmed) {$dds.Empty} else {$null}
+            LastEvent=$(if ($lastFresh) {$lastFresh.Id} else {$null})
+            LastRecord=$(if ($lastFresh) {$lastFresh.RecordId} else {$null})
+            EmptyDdsRecord=$(if ($emptyConfirmed) {$dds.Empty} else {$null})
             FailureRecord=$failedRecord
-            ClockRecord=if ($clockWarning) {$clockWarning.RecordId} else {$null}
+            ClockRecord=$(if ($clockWarning) {$clockWarning.RecordId} else {$null})
         })
         return $outcome
     }
@@ -1487,7 +1487,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                 $status=if ($reply.State -ne 'Completed') {$reply.State} elseif ($reply.ExitCode -eq 0) {'Requested'} else {'Failed'}
             }
         } catch {$status='ServiceOrSyncFailed'}
-        [pscustomobject]@{State=$status;ServiceBefore=$before;StartType=$start;ServiceStarted=$started;ExitCode=if ($reply) {$reply.ExitCode} else {$null};Codes=if ($reply) {@(Get-ItadErrorCodes ($reply.Lines -join ' '))} else {@()}}
+        [pscustomobject]@{State=$status;ServiceBefore=$before;StartType=$start;ServiceStarted=$started;ExitCode=$(if ($reply) {$reply.ExitCode} else {$null});Codes=$(if ($reply) {@(Get-ItadErrorCodes ($reply.Lines -join ' '))} else {@()})}
     }
     function Test-ItadClockSyncAllowed($Measurement,$DomainJoined,[bool]$SuspectClock) {
         # Workstations outside OOBE get a read-only measurement. Do not modify service
@@ -1498,7 +1498,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         try {
             Invoke-ItadReadStage 'Clock verification' 11 @('Invoke-ItadTimeCommand','Get-ItadNtpAssessment','Get-ItadClockMeasurement','Get-OobeLabel','Get-Bookmark') {Get-ItadClockMeasurement} $null -Diagnostic:$Diagnostic
         } catch {
-            [pscustomobject]@{Quality=if ($_.Exception.Message -match 'Aborted') {'Skipped'} else {'Unverified'};OffsetSeconds=$null;Reference=$null;Utc=[datetime]::UtcNow.ToString('o');Context='Unknown';TimeService='Unknown';ServiceStart='Unknown';ApRecord=$null}
+            [pscustomobject]@{Quality=$(if ($_.Exception.Message -match 'Aborted') {'Skipped'} else {'Unverified'});OffsetSeconds=$null;Reference=$null;Utc=[datetime]::UtcNow.ToString('o');Context='Unknown';TimeService='Unknown';ServiceStart='Unknown';ApRecord=$null}
         }
     }
     function Update-ItadClockBoundary($Session,$Measurement,[bool]$Invalidated) {
@@ -1520,7 +1520,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             Update-ItadClockBoundary $qaSession $before $true
             try {
                 $sync=Invoke-ItadReadStage 'Windows Time synchronization' 20 @('Invoke-ItadTimeCommand','Invoke-ItadConfiguredTimeSync','Get-ItadErrorCodes') {Invoke-ItadConfiguredTimeSync} $null -Diagnostic:$Diagnostic
-            } catch {$sync=[pscustomobject]@{State=if ($_.Exception.Message -match 'Aborted') {'Aborted'} else {'Unavailable'}}}
+            } catch {$sync=[pscustomobject]@{State=$(if ($_.Exception.Message -match 'Aborted') {'Aborted'} else {'Unavailable'})}}
             Add-ItadTrace ClockSync $sync
             if ($sync.State -ne 'Aborted') {
                 $after=Read-ItadClockSnapshot -Diagnostic:$Diagnostic
@@ -1635,7 +1635,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                 # Read-only NTP measurement. Does not set the clock or depend on W32Time running.
                 $samples=@(w32tm.exe /stripchart /computer:time.windows.com /samples:1 /dataonly 2>&1 | ForEach-Object {[string]$_})
                 $offset=@($samples | ForEach-Object {if ($_ -match '([+-]\d+(?:[.,]\d+)?)s\s*$') {$Matches[1]}} | Select-Object -Last 1)
-                [pscustomobject]@{Kind='Ntp';Host='time.windows.com';OffsetSeconds=if ($offset.Count) {$offset[0]} else {$null};Status=if ($offset.Count) {'Measured'} else {'Unverified'}}
+                [pscustomobject]@{Kind='Ntp';Host='time.windows.com';OffsetSeconds=$(if ($offset.Count) {$offset[0]} else {$null});Status=$(if ($offset.Count) {'Measured'} else {'Unverified'})}
             }
             $wait=Wait-ItadJob $worker $(if ($Scope -eq 'Activation') {42} else {32}) 'Network / time'
             $completed=$wait -eq 'Completed'
@@ -1770,7 +1770,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $ev=$Meta.AutopilotEvidence
         $mask=Convert-ItadMask $diag.CloudAssignedOobeConfig
         $lines=[Collections.Generic.List[string]]::new()
-        $lines.Add("AP82 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
+        $lines.Add("AP83 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
         $lines.Add("UTC $(Format-ItadTime $Meta.CaptureUtc) boot $(Format-ItadTime $Meta.LastBootUtc) tz=$($State.UtcOffsetMinutes)m W32=$Service")
         if ($Meta.Clock) {
             $c=$Meta.Clock
@@ -1894,7 +1894,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                     $display=@($display | Select-Object -First $head)+@($display | Select-Object -Last ($limit-$head))
                 }
                 foreach ($line in $display) {
-                    $color=if ($line -match '^AP82|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
+                    $color=if ($line -match '^AP83|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
                     if ($line.Length -gt $screenWidth) {$line=$line.Substring(0,$screenWidth-3)+'...'}
                     Write-Host $line -ForegroundColor $color
                 }
@@ -2018,13 +2018,22 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $ddsEmpty=@($apRows | Where-Object {$_.Event -eq 704 -and $_.Signals -contains 'DdsZtdPolicyManager' -and $_.Signals -contains 'empty profile'})
         $ddsProfile=@($apRows | Where-Object {$_.Event -eq 703 -and $_.Signals -contains 'DdsZtdPolicyManager'})
         $stamp={param($item) if ($item) {[ordered]@{Record=$item.Record;Event=$item.Event;Utc=$item.Utc;Transition=$item.Transition}}}
+        $firstRetained=$null;$lastRetained=$null;$firstPositive=$null;$lastPositive=$null
+        if ($apRows.Count) {
+            $firstRetained=& $stamp ($apRows[0])
+            $lastRetained=& $stamp ($apRows[-1])
+        }
+        if ($positives.Count) {
+            $firstPositive=& $stamp ($positives[0])
+            $lastPositive=& $stamp ($positives[-1])
+        }
         [ordered]@{
             Retained=$apRows.Count
-            FirstRetained=if ($apRows.Count) {& $stamp $apRows[0]}
-            LastRetained=if ($apRows.Count) {& $stamp $apRows[-1]}
+            FirstRetained=$firstRetained
+            LastRetained=$lastRetained
             PositiveEvidenceCount=$positives.Count
-            FirstPositive=if ($positives.Count) {& $stamp $positives[0]}
-            LastPositive=if ($positives.Count) {& $stamp $positives[-1]}
+            FirstPositive=$firstPositive
+            LastPositive=$lastPositive
             TagEmptyCount=$tagEmpty.Count;DdsEmptyCount=$ddsEmpty.Count;Dds703Count=$ddsProfile.Count
             Scope='Retained exported records, ordered by record ID. Device clock may have changed. Not original QA verdict or cloud assignment history.'
         }
@@ -2059,14 +2068,14 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             $summary=[ordered]@{
                 RecommendedAction=(Get-ItadCurrentRecommendation $DecisionAp $DecisionPass);AutopilotHistory=$apHistory
                 FormFactor=$shape;Firmware=$firmware;TPM=$tpmCheck
-                Schema=2;Revision='1.0.40-r82';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
+                Schema=2;Revision='1.0.41-r83';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
                 Session=$qaSession.Id;Export=$qaSession.Exports;StartedUtc=$qaSession.Start;CaptureUtc=$stamp.ToString('o');Stage=$Stage;Verdict=$verdict;Storage=[regex]::Match([string]$inventory.Detail,'[0-9,.]+ GiB storage').Value
-                LastBootUtc=if ($os.LastBootUpTime) {$os.LastBootUpTime.ToUniversalTime().ToString('o')} else {$null}
+                LastBootUtc=$(if ($os.LastBootUpTime) {$os.LastBootUpTime.ToUniversalTime().ToString('o')} else {$null})
                 Checks=$checks;SkippedChecks=@($qaSession.SkippedChecks);Oobe=$DecisionAp.InOobe;PersonalScreenObserved=[bool]$flow.Evidence;AutopilotEvidence=$DecisionAp.Evidence;LocalManagement=$management.Evidence;WifiEvidence=$w.Evidence
                 Clock=$qaSession.Clock;ApBookmark=$apBookmark;ShellBookmark=$shellBookmark;Events=$coverage;TraceErrors=$qaSession.Errors;DriverRestart=[bool]$benchDriverRestart
                 Scope='Local bench evidence only. Cloud deregistration and shipment are unverified. Times use the device clock.'
             }
-            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r82","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
+            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r83","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
             $notes+="NEXT | $($summary.RecommendedAction.Text)"
             if ($apHistory.FirstPositive) {$notes+="First retained positive AP evidence: record #$($apHistory.FirstPositive.Record), event $($apHistory.FirstPositive.Event), $($apHistory.FirstPositive.Utc) (device clock)."}
             $notes+="AP history: $($apHistory.Retained) retained; $($apHistory.PositiveEvidenceCount) positive indicators; Tag empty $($apHistory.TagEmptyCount); DDS empty $($apHistory.DdsEmptyCount)."
@@ -2134,10 +2143,10 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $safeSerial=[regex]::Replace($BiosSerial,'[^A-Za-z0-9_-]','_')
         $safeSerial=$safeSerial.Substring(0,[Math]::Min($safeSerial.Length,64))
         $receipt=[ordered]@{
-            Schema=1; Revision='1.0.40-r82'; Utc=[datetime]::UtcNow.ToString('o')
+            Schema=1; Revision='1.0.41-r83'; Utc=[datetime]::UtcNow.ToString('o')
             Serial=$BiosSerial; Model=$SystemModel; OsBuild=$OsBuild
-            LastBootUtc=if ($Boot) {$Boot.ToUniversalTime().ToString('o')} else {$null}
-            Stage=$Stage; SkippedChecks=@($qaSession.SkippedChecks); Verdict=if ($Pass) {'PASS'} else {'HOLD'}
+            LastBootUtc=$(if ($Boot) {$Boot.ToUniversalTime().ToString('o')} else {$null})
+            Stage=$Stage; SkippedChecks=@($qaSession.SkippedChecks); Verdict=$(if ($Pass) {'PASS'} else {'HOLD'})
             Inventory=$Inventory.State; Activation=$License.State; Autopilot=$Ap.State
             RecommendedAction=(Get-ItadCurrentRecommendation $Ap $Pass $Wifi $Bt)
             AutopilotEvidence=$Ap.Evidence; LocalManagement=$Management.State; LocalManagementEvidence=$Management.Evidence
@@ -3033,7 +3042,7 @@ public sealed class WuCallback71 : IWuCallback71 {
     function New-ItadPickerLine($Text,$Width,$Color='Gray',$Focus=$false) {
         $line=([string]$Text -replace '[\x00-\x1f\x7f]',' ')
         if ($line.Length -gt $Width) {$line=$line.Substring(0,$Width-3)+'...'}
-        [pscustomobject]@{Text=$line.PadRight($Width);Color=if ($Focus) {'White'} else {$Color};Background=if ($Focus) {'DarkBlue'} else {''}}
+        [pscustomobject]@{Text=$line.PadRight($Width);Color=$(if ($Focus) {'White'} else {$Color});Background=$(if ($Focus) {'DarkBlue'} else {''})}
     }
     function Get-ItadPickerFrame($View,$Rows,$Width) {
         $row=$Rows[$View.Index]
@@ -3699,7 +3708,7 @@ public sealed class WuCallback71 : IWuCallback71 {
                     $items=@(Get-WinEvent -LogName $log -MaxEvents ($limit+1) -ErrorAction Stop | Sort-Object RecordId)
                     $capped=$items.Count -gt $limit
                     if ($capped) {$items=@($items | Select-Object -Last $limit)}
-                    Add-OobeTraceRow $Root 'coverage.jsonl' @{Utc=[datetime]::UtcNow.ToString('o');Segment=$Segment;Source=$name;Status=if ($capped) {'InitialHistoryCapped'} else {'InitialHistory'};First=$items[0].RecordId;Head=$end;Phase='BeforeOrAtFirstObservation'}
+                    Add-OobeTraceRow $Root 'coverage.jsonl' @{Utc=[datetime]::UtcNow.ToString('o');Segment=$Segment;Source=$name;Status=$(if ($capped) {'InitialHistoryCapped'} else {'InitialHistory'});First=$items[0].RecordId;Head=$end;Phase='BeforeOrAtFirstObservation'}
                     # The descending query may see events newer than the head read; honor the observed batch.
                     $through=[long]$items[-1].RecordId
                 } else {
@@ -3861,7 +3870,7 @@ public sealed class WuCallback71 : IWuCallback71 {
         $tag=$tag.Substring(0,[Math]::Min(64,$tag.Length))
         $base='{0}_OOBE_TRACE_{1}_{2}_{3}' -f $tag,$stamp.ToString('yyyyMMdd_HHmmssZ'),$Meta.Id.Substring(0,12),([guid]::NewGuid().ToString('N').Substring(0,6))
         $readme=@"
-ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r82
+ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r83
 This is diagnostic evidence, not a QA pass or cloud release certificate.
 Order within one event channel by Epoch and Record, not UTC.
 Within a segment use ElapsedMs. Across segments compare boot, event records and manual markers.
@@ -3884,7 +3893,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
             $root=Get-OobeTraceRoot
             while ($true) {
                 $meta=Read-OobeTraceJson $root 'meta.json'
-                Show-ItadSection 'OOBE TRACE / LAB MODE r82'
+                Show-ItadSection 'OOBE TRACE / LAB MODE r83'
                 Write-Host '  Observe setup normally. This does not run activation, sync time, or change provisioning.'
                 if (-not $meta) {
                     Write-Host '  [S] Start from current screen    [Enter] Exit'
@@ -3895,7 +3904,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     $full=(Read-Host '  Full forensic capture? [Y/n]') -ne 'n'
                     if ([IO.Directory]::Exists($root) -and @([IO.Directory]::EnumerateFileSystemEntries($root)).Count) {throw 'Existing incomplete trace folder; inspect before starting another.'}
                     [void][IO.Directory]::CreateDirectory($root)
-                    $meta=[ordered]@{Schema=1;Revision='r82';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
+                    $meta=[ordered]@{Schema=1;Revision='r83';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'meta.json')) $meta
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'navigation.json')) (Get-OobeTraceNavigation)
                     Add-OobeTraceMarker $root 'Start' 'Start'
@@ -3998,7 +4007,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
     $inventory=$null
     $shape=[pscustomobject]@{Kind='Unknown';Portable=$false}
     $managementWorker=$null
-    Write-Host '  ITAD  /  BENCH QA    1.0.40 (r82)    Checking hardware and setup...' -ForegroundColor Cyan
+    Write-Host '  ITAD  /  BENCH QA    1.0.41 (r83)    Checking hardware and setup...' -ForegroundColor Cyan
     try {
         while ($true) {
             $qaSession.SkippedChecks=@()
@@ -4064,7 +4073,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                 $licenseRead=$license.ReadEvidence
             } catch {
                 $preferWmi=$false
-                $licenseRead=@{Query=if ((Test-ItadSkipped 'CIM licensing status') -or (Test-ItadSkipped 'WMI licensing status')) {'Aborted'} else {'Failed'};Codes=@(Get-ItadErrorCodes $_.Exception.Message)}
+                $licenseRead=@{Query=$(if ((Test-ItadSkipped 'CIM licensing status') -or (Test-ItadSkipped 'WMI licensing status')) {'Aborted'} else {'Failed'});Codes=@(Get-ItadErrorCodes $_.Exception.Message)}
                 $license=Result 'RECHECK' ('Windows licensing read unavailable. '+$_.Exception.Message)
             }
             if ($license.State -in 'VERIFY','ACTIVATE' -and -not (Test-ItadSkipped 'CIM licensing status') -and -not (Test-ItadSkipped 'WMI licensing status')) {
@@ -4149,7 +4158,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     $reply=@(Receive-Job $activation -ErrorAction Stop)
                     if ($reply.Count -ne 1 -or $null -eq $reply[0]) {throw 'Missing activation result'}
                     $code='0x{0:X8}' -f [uint32]$reply[0]
-                    $attemptOutcome=[pscustomobject]@{State=if ([uint32]$reply[0] -eq 0) {'Accepted'} else {'Rejected'};Code=$code;Seconds=[math]::Round($attemptTimer.Elapsed.TotalSeconds,1)}
+                    $attemptOutcome=[pscustomobject]@{State=$(if ([uint32]$reply[0] -eq 0) {'Accepted'} else {'Rejected'});Code=$code;Seconds=[math]::Round($attemptTimer.Elapsed.TotalSeconds,1)}
                     if ([uint32]$reply[0] -ne 0) {throw "Activation returned ${code}: $(Get-ItadCodeHint $code)"}
                     $verifiedId=$attemptId
                     $attemptDetail='Activation succeeded; checking local status.'
@@ -4263,9 +4272,9 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
             $management=Get-LocalManagementDecision $sys.PartOfDomain $localReply
             $management | Add-Member NoteProperty Evidence ([pscustomobject]@{
                 ADJoined=$sys.PartOfDomain
-                Entra=if ($localReply) {$localReply.Join} else {'UNKNOWN'}
-                EntraSource=if ($localReply) {$localReply.JoinSource} else {'UNKNOWN'}
-                MDM=if ($localReply) {$localReply.Mdm} else {'UNKNOWN'}
+                Entra=$(if ($localReply) {$localReply.Join} else {'UNKNOWN'})
+                EntraSource=$(if ($localReply) {$localReply.JoinSource} else {'UNKNOWN'})
+                MDM=$(if ($localReply) {$localReply.Mdm} else {'UNKNOWN'})
             })
             if ($shape.Portable) {
                 $b=Get-PortableRadio (Result $b.State $b.Detail) bthserv
@@ -4287,7 +4296,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                 RadioExpected=$expectOnboardRadios;PersonalScreenObserved=[bool]$flow.Evidence;DeviceState=$drivers.State
                 Problems=@($bad | ForEach-Object {[ordered]@{Class=$_.Class;Status=$_.Status;Problem=[string]$_.Problem}})
                 Links=@($net | ForEach-Object {[ordered]@{Status=[string]$_.Status;Medium=[string]$_.NdisPhysicalMedium;Driver=$_.DriverVersion}})
-                SkippedChecks=@($qaSession.SkippedChecks);State=if (@($qaSession.SkippedChecks | Where-Object {$_}).Count) {$null} else {Get-ItadState}
+                SkippedChecks=@($qaSession.SkippedChecks);State=$(if (@($qaSession.SkippedChecks | Where-Object {$_})).Count) {$null} else {Get-ItadState}
             })
             $actions=@('R Recheck','D Drivers','L Logs / USB','U Save ZIP','F Full details','A AP evidence')
             $actions+=@('N Network / time','C Clock / sync','T Troubleshoot','O OOBE R&D trace')
