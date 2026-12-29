@@ -1,4 +1,4 @@
-# ITAD bench check | Windows PowerShell 5.1 | Revision 83
+# ITAD bench check | Windows PowerShell 5.1 | Revision 84
 & {
     $ErrorActionPreference = 'Stop'
     function Get-StorageLabel {
@@ -184,7 +184,7 @@
         }
     }
     function Show-ItadBench([switch]$Full) {
-        Show-ItadSection 'ITAD  /  BENCH QA    r83'
+        Show-ItadSection 'ITAD  /  BENCH QA    r84'
         $reasons=@()
         if (@($qaSession.SkippedChecks).Count) {$reasons+='Skipped checks'}
         if ($platformCheck.State -eq 'RECHECK' -or $qaSession.ImageConcern) {$reasons+='Windows health'}
@@ -1770,7 +1770,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $ev=$Meta.AutopilotEvidence
         $mask=Convert-ItadMask $diag.CloudAssignedOobeConfig
         $lines=[Collections.Generic.List[string]]::new()
-        $lines.Add("AP83 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
+        $lines.Add("AP84 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
         $lines.Add("UTC $(Format-ItadTime $Meta.CaptureUtc) boot $(Format-ItadTime $Meta.LastBootUtc) tz=$($State.UtcOffsetMinutes)m W32=$Service")
         if ($Meta.Clock) {
             $c=$Meta.Clock
@@ -1894,7 +1894,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                     $display=@($display | Select-Object -First $head)+@($display | Select-Object -Last ($limit-$head))
                 }
                 foreach ($line in $display) {
-                    $color=if ($line -match '^AP83|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
+                    $color=if ($line -match '^AP84|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
                     if ($line.Length -gt $screenWidth) {$line=$line.Substring(0,$screenWidth-3)+'...'}
                     Write-Host $line -ForegroundColor $color
                 }
@@ -2068,14 +2068,14 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             $summary=[ordered]@{
                 RecommendedAction=(Get-ItadCurrentRecommendation $DecisionAp $DecisionPass);AutopilotHistory=$apHistory
                 FormFactor=$shape;Firmware=$firmware;TPM=$tpmCheck
-                Schema=2;Revision='1.0.41-r83';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
+                Schema=2;Revision='1.0.42-r84';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
                 Session=$qaSession.Id;Export=$qaSession.Exports;StartedUtc=$qaSession.Start;CaptureUtc=$stamp.ToString('o');Stage=$Stage;Verdict=$verdict;Storage=[regex]::Match([string]$inventory.Detail,'[0-9,.]+ GiB storage').Value
                 LastBootUtc=$(if ($os.LastBootUpTime) {$os.LastBootUpTime.ToUniversalTime().ToString('o')} else {$null})
                 Checks=$checks;SkippedChecks=@($qaSession.SkippedChecks);Oobe=$DecisionAp.InOobe;PersonalScreenObserved=[bool]$flow.Evidence;AutopilotEvidence=$DecisionAp.Evidence;LocalManagement=$management.Evidence;WifiEvidence=$w.Evidence
                 Clock=$qaSession.Clock;ApBookmark=$apBookmark;ShellBookmark=$shellBookmark;Events=$coverage;TraceErrors=$qaSession.Errors;DriverRestart=[bool]$benchDriverRestart
                 Scope='Local bench evidence only. Cloud deregistration and shipment are unverified. Times use the device clock.'
             }
-            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r83","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
+            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r84","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
             $notes+="NEXT | $($summary.RecommendedAction.Text)"
             if ($apHistory.FirstPositive) {$notes+="First retained positive AP evidence: record #$($apHistory.FirstPositive.Record), event $($apHistory.FirstPositive.Event), $($apHistory.FirstPositive.Utc) (device clock)."}
             $notes+="AP history: $($apHistory.Retained) retained; $($apHistory.PositiveEvidenceCount) positive indicators; Tag empty $($apHistory.TagEmptyCount); DDS empty $($apHistory.DdsEmptyCount)."
@@ -2143,7 +2143,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $safeSerial=[regex]::Replace($BiosSerial,'[^A-Za-z0-9_-]','_')
         $safeSerial=$safeSerial.Substring(0,[Math]::Min($safeSerial.Length,64))
         $receipt=[ordered]@{
-            Schema=1; Revision='1.0.41-r83'; Utc=[datetime]::UtcNow.ToString('o')
+            Schema=1; Revision='1.0.42-r84'; Utc=[datetime]::UtcNow.ToString('o')
             Serial=$BiosSerial; Model=$SystemModel; OsBuild=$OsBuild
             LastBootUtc=$(if ($Boot) {$Boot.ToUniversalTime().ToString('o')} else {$null})
             Stage=$Stage; SkippedChecks=@($qaSession.SkippedChecks); Verdict=$(if ($Pass) {'PASS'} else {'HOLD'})
@@ -3870,7 +3870,7 @@ public sealed class WuCallback71 : IWuCallback71 {
         $tag=$tag.Substring(0,[Math]::Min(64,$tag.Length))
         $base='{0}_OOBE_TRACE_{1}_{2}_{3}' -f $tag,$stamp.ToString('yyyyMMdd_HHmmssZ'),$Meta.Id.Substring(0,12),([guid]::NewGuid().ToString('N').Substring(0,6))
         $readme=@"
-ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r83
+ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r84
 This is diagnostic evidence, not a QA pass or cloud release certificate.
 Order within one event channel by Epoch and Record, not UTC.
 Within a segment use ElapsedMs. Across segments compare boot, event records and manual markers.
@@ -3893,7 +3893,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
             $root=Get-OobeTraceRoot
             while ($true) {
                 $meta=Read-OobeTraceJson $root 'meta.json'
-                Show-ItadSection 'OOBE TRACE / LAB MODE r83'
+                Show-ItadSection 'OOBE TRACE / LAB MODE r84'
                 Write-Host '  Observe setup normally. This does not run activation, sync time, or change provisioning.'
                 if (-not $meta) {
                     Write-Host '  [S] Start from current screen    [Enter] Exit'
@@ -3904,7 +3904,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     $full=(Read-Host '  Full forensic capture? [Y/n]') -ne 'n'
                     if ([IO.Directory]::Exists($root) -and @([IO.Directory]::EnumerateFileSystemEntries($root)).Count) {throw 'Existing incomplete trace folder; inspect before starting another.'}
                     [void][IO.Directory]::CreateDirectory($root)
-                    $meta=[ordered]@{Schema=1;Revision='r83';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
+                    $meta=[ordered]@{Schema=1;Revision='r84';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'meta.json')) $meta
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'navigation.json')) (Get-OobeTraceNavigation)
                     Add-OobeTraceMarker $root 'Start' 'Start'
@@ -4007,7 +4007,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
     $inventory=$null
     $shape=[pscustomobject]@{Kind='Unknown';Portable=$false}
     $managementWorker=$null
-    Write-Host '  ITAD  /  BENCH QA    1.0.41 (r83)    Checking hardware and setup...' -ForegroundColor Cyan
+    Write-Host '  ITAD  /  BENCH QA    1.0.42 (r84)    Checking hardware and setup...' -ForegroundColor Cyan
     try {
         while ($true) {
             $qaSession.SkippedChecks=@()
@@ -4288,6 +4288,8 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
             $benchPass=Test-BenchPass $inventory $license $ap $w $b $management $benchDriverRestart
             if (-not (Test-ItadHealthGate $qaSession.SkippedChecks $firmware $tpmCheck $platformCheck $qaSession.ImageConcern)) {$benchPass=$false}
             Show-ItadBench
+            $traceState=$null
+            if (-not @($qaSession.SkippedChecks | Where-Object {$_}).Count) {$traceState=Get-ItadState}
             Add-ItadTrace 'BenchResult' ([ordered]@{
                 RecommendedAction=(Get-ItadCurrentRecommendation $ap $benchPass)
                 Serial=$bios.SerialNumber;Pass=$benchPass;Inventory=$inventory.State;Activation=(Get-ItadObservation $license);Autopilot=(Get-ItadObservation $ap)
@@ -4296,7 +4298,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                 RadioExpected=$expectOnboardRadios;PersonalScreenObserved=[bool]$flow.Evidence;DeviceState=$drivers.State
                 Problems=@($bad | ForEach-Object {[ordered]@{Class=$_.Class;Status=$_.Status;Problem=[string]$_.Problem}})
                 Links=@($net | ForEach-Object {[ordered]@{Status=[string]$_.Status;Medium=[string]$_.NdisPhysicalMedium;Driver=$_.DriverVersion}})
-                SkippedChecks=@($qaSession.SkippedChecks);State=$(if (@($qaSession.SkippedChecks | Where-Object {$_})).Count) {$null} else {Get-ItadState}
+                SkippedChecks=@($qaSession.SkippedChecks);State=$traceState
             })
             $actions=@('R Recheck','D Drivers','L Logs / USB','U Save ZIP','F Full details','A AP evidence')
             $actions+=@('N Network / time','C Clock / sync','T Troubleshoot','O OOBE R&D trace')
