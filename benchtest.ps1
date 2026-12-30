@@ -1,4 +1,4 @@
-# ITAD bench check | Windows PowerShell 5.1 | Revision 86
+# ITAD bench check | Windows PowerShell 5.1 | Revision 89
 & {
     $ErrorActionPreference = 'Stop'
     function Get-StorageLabel {
@@ -121,6 +121,630 @@
     function New-ItadRecommendation($Code,$Key,$Text,$Level='Action') {
         [pscustomobject]@{Code=$Code;Key=$Key;Text=$Text;Level=$Level}
     }
+    # Laptop hardware: session-scoped technician confirmations, separate from automated detection.
+    function New-ItadLaptopState {
+        $tests=[ordered]@{}
+        foreach ($name in 'display','audio','camera','input') {$tests[$name]=[ordered]@{Result='NotTested';Utc=$null;Source=$null;Evidence=$null}}
+        return [ordered]@{Schema=1;Tests=$tests;Mode='NotOpened';LastOpenedUtc=$null;LastOutcome=$null}
+    }
+    function Get-ItadLaptopRow($Portable,$State) {
+        if (-not $Portable) {return Result 'N/A' 'Desktop flow.'}
+        if (-not $State) {$State=New-ItadLaptopState}
+        $parts=@()
+        $failed=$false
+        foreach ($name in 'display','audio','camera','input') {
+            $value=$State.Tests[$name].Result
+            $label=switch ($name) {'display' {'LCD'} 'audio' {'Speakers'} 'camera' {'Webcam'} 'input' {'Input (optional)'}}
+            $shown=switch ($value) {'Pass' {'pass'} 'Fail' {'fail'} 'NotFitted' {'not fitted'} default {'pending'}}
+            $parts+="$($label): $shown"
+            if ($value -eq 'Fail') {$failed=$true}
+        }
+        $detail=$parts -join ' | '
+        if ($failed) {return Result 'HOLD' $detail}
+        if ($State.Tests.display.Result -eq 'Pass' -and $State.Tests.audio.Result -eq 'Pass' -and $State.Tests.camera.Result -in 'Pass','NotFitted') {return Result 'OK' $detail}
+        return Result 'RECHECK' $detail
+    }
+    function Test-ItadLaptopGate($Portable,$State) {
+        return ((Get-ItadLaptopRow $Portable $State).State -in 'OK','N/A')
+    }
+    function Set-ItadLaptopResult($State,$Payload,[switch]$ManualFallback) {
+        $name=[string]$Payload.Test
+        $verdict=[string]$Payload.Result
+        if ($name -cnotin 'display','audio','camera','input' -or $verdict -cnotin 'Pass','Fail','NotFitted') {throw 'Invalid test or result.'}
+        if ($verdict -eq 'NotFitted' -and ($name -ne 'camera' -or $Payload.ConfirmedAbsent -isnot [bool] -or -not $Payload.ConfirmedAbsent)) {throw 'Physical absence confirmation required.'}
+        $evidence=[ordered]@{}
+        $fields=switch ($name) {
+            'display' {@('BlackWhite','Rgb')}
+            'audio' {@('Left','Both','Right')}
+            'camera' {@('Frame')}
+            'input' {@('Moved','Left','Right','Scroll','Middle','Chord')}
+        }
+        $required=switch ($name) {
+            'display' {@('BlackWhite','Rgb')}
+            'audio' {@('Left','Both','Right')}
+            'camera' {@('Frame')}
+            'input' {@('Moved','Left','Right','Scroll')}
+        }
+        if (-not $ManualFallback) {
+            foreach ($field in $fields) {
+                $value=$Payload.Evidence.$field
+                if ($value -is [bool]) {$evidence[$field]=$value}
+            }
+            if ($name -eq 'camera') {
+                foreach ($field in 'Width','Height') {
+                    $value=$Payload.Evidence.$field
+                    if (($value -is [int] -or $value -is [long]) -and $value -ge 0 -and $value -le 8192) {$evidence[$field]=[int]$value}
+                }
+            }
+            if ($name -eq 'input') {
+                $value=$Payload.Evidence.KeysSeen
+                if (($value -is [int] -or $value -is [long]) -and $value -ge 0 -and $value -le 512) {$evidence.KeysSeen=[int]$value}
+            }
+            if ($verdict -eq 'Pass') {
+                foreach ($field in $required) {if ($evidence[$field] -ne $true) {throw 'Required observation not received.'}}
+                if ($name -eq 'camera' -and (-not $evidence.Width -or -not $evidence.Height)) {throw 'No valid video dimensions.'}
+            }
+        } else {$evidence.ConsoleConfirmation=$true}
+        if ($verdict -eq 'NotFitted') {$evidence.PhysicallyAbsentConfirmed=$true}
+        $source=if ($ManualFallback) {'TechnicianConsole'} else {'BrowserTechnician'}
+        $record=[ordered]@{Result=$verdict;Utc=[datetime]::UtcNow.ToString('o');Source=$source;Evidence=$evidence}
+        $State.Tests[$name]=$record
+        return $record
+    }
+    function Reset-ItadLaptopPasses($State) {
+        if (-not $State) {return}
+        foreach ($name in 'display','audio','camera','input') {
+            if ($State.Tests[$name].Result -eq 'Pass') {
+                $State.Tests[$name]=[ordered]@{Result='NotTested';Utc=[datetime]::UtcNow.ToString('o');Source='DriverRepair';Evidence=$null}
+                Add-ItadTrace 'LaptopHardwareInvalidated' @{Test=$name;Reason='Driver repair'}
+            }
+        }
+    }
+    function Get-ItadLaptopPublicState($State) {
+        $result=[ordered]@{}
+        foreach ($name in 'display','audio','camera','input') {$result[$name]=$State.Tests[$name].Result}
+        return $result
+    }
+    # Only a random per-launch loopback URI is listened on. No firewall rule, external
+    # service, privileged browser option, setup change, policy change or camera recording.
+    function New-ItadLaptopListener {
+        for ($i=0;$i -lt 3;$i++) {
+            $probe=$null;$listener=$null
+            try {
+                $probe=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+                $probe.Start()
+                $port=$probe.LocalEndpoint.Port
+                $probe.Stop()
+                $origin="http://127.0.0.1:$port"
+                $path='/'+[guid]::NewGuid().ToString('N')+'/'
+                $listener=[Net.HttpListener]::new()
+                $listener.Prefixes.Add($origin+$path)
+                $listener.Start()
+                return @{Listener=$listener;Origin=$origin;Path=$path;Uri=($origin+$path)}
+            } catch {if ($listener) {$listener.Close()}}
+            finally {if ($probe) {$probe.Stop()}}
+        }
+        return $null
+    }
+    function Write-ItadLaptopResponse($Response,[int]$Code,[string]$Type,[byte[]]$Bytes) {
+        try {
+            $Response.StatusCode=$Code
+            $Response.ContentType=$Type
+            $Response.Headers['Cache-Control']='no-store'
+            $Response.Headers['X-Content-Type-Options']='nosniff'
+            $Response.ContentLength64=$Bytes.Length
+            $Response.OutputStream.Write($Bytes,0,$Bytes.Length)
+        } finally {$Response.Close()}
+    }
+    function Read-ItadLaptopBody($Request) {
+        if ($Request.ContentLength64 -lt 1 -or $Request.ContentLength64 -gt 4096 -or $Request.ContentType -notmatch '^application/json(?:;|$)') {throw 'Invalid body.'}
+        $buffer=New-Object byte[] ([int]$Request.ContentLength64)
+        $offset=0
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        while ($offset -lt $buffer.Length) {
+            $pending=$Request.InputStream.ReadAsync($buffer,$offset,$buffer.Length-$offset)
+            $left=[Math]::Max(0,2000-[int]$timer.ElapsedMilliseconds)
+            if (-not $pending.Wait($left)) {throw 'Request timed out.'}
+            $count=$pending.Result
+            if ($count -le 0) {throw 'Incomplete request.'}
+            $offset+=$count
+        }
+        return ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($buffer)) -ErrorAction Stop
+    }
+    function Invoke-ItadLaptopHost($HostInfo,[byte[]]$Bytes,$State,$Process) {
+        $listener=$HostInfo.Listener
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        $opened=$false;$finished=$false;$outcome='Timeout';$pending=$null;$trackedProcess=$false
+        while ($timer.Elapsed.TotalMinutes -lt 20) {
+            if (Test-ItadAbortKey) {$outcome='Aborted';break}
+            if (-not $opened -and $timer.Elapsed.TotalSeconds -gt 18) {$outcome='NoPage';break}
+            if ($opened -and $trackedProcess -and $Process.HasExited) {$outcome='Closed';break}
+            if (-not $pending) {$pending=$listener.GetContextAsync()}
+            if (-not $pending.Wait(150)) {continue}
+            $context=$pending.Result;$pending=$null
+            try {
+                $request=$context.Request
+                $path=$request.Url.AbsolutePath
+                $status=404
+                $type='application/json; charset=utf-8'
+                $body=[Text.Encoding]::UTF8.GetBytes('{"ok":false}')
+                if ([Net.IPAddress]::IsLoopback($request.RemoteEndPoint.Address) -and $request.Url.Authority -eq ([uri]$HostInfo.Origin).Authority) {
+                    if ($request.HttpMethod -eq 'GET' -and $path -ceq $HostInfo.Path) {
+                        $opened=$true;$trackedProcess=-not $Process.HasExited
+                        $status=200;$type='text/html; charset=utf-8';$body=$Bytes
+                    } elseif ($request.HttpMethod -eq 'GET' -and $path -ceq ($HostInfo.Path+'state')) {
+                        $status=200;$body=[Text.Encoding]::UTF8.GetBytes((Get-ItadLaptopPublicState $State | ConvertTo-Json -Compress))
+                    } elseif ($request.HttpMethod -eq 'POST' -and $request.Headers['Origin'] -ceq $HostInfo.Origin -and $path -cin @(($HostInfo.Path+'result'),($HostInfo.Path+'finish'))) {
+                        try {
+                            $payload=Read-ItadLaptopBody $request
+                            if ($path -ceq ($HostInfo.Path+'result')) {
+                                $record=Set-ItadLaptopResult $State $payload
+                                Add-ItadTrace 'LaptopHardware' @{Test=$payload.Test;Result=$record}
+                            } else {$finished=$true;$outcome='Finished'}
+                            $status=200;$body=[Text.Encoding]::UTF8.GetBytes('{"ok":true}')
+                        } catch {$status=400}
+                    }
+                }
+                Write-ItadLaptopResponse $context.Response $status $type $body
+            } catch {try {$context.Response.Close()} catch {}}
+            if ($finished) {break}
+        }
+        return @{Opened=$opened;Outcome=$outcome}
+    }
+    function Start-ItadLaptopEdge($Edge,$Uri,$Profile) {
+        $argsLine='--app="{0}" --user-data-dir="{1}" --no-first-run --no-default-browser-check' -f $Uri,$Profile
+        Start-Process -FilePath $Edge -ArgumentList $argsLine -PassThru -ErrorAction Stop
+    }
+    function Read-ItadLaptopFallback($State) {
+        Show-ItadText 'Offline window: record ONLY tests you personally completed and verified. Enter leaves pending / existing result unchanged.' Yellow
+        foreach ($name in 'display','audio','camera','input') {
+            $label=switch ($name) {'display' {'LCD black/white and RGB'} 'audio' {'Left, both and right speaker sound'} 'camera' {'Live built-in webcam picture'} 'input' {'Built-in touchpad movement, primary/secondary click and scroll (optional)'}}
+            $options=if ($name -eq 'camera') {'P pass / F fail / N physically absent / Enter skip'} else {'P pass / F fail / Enter skip'}
+            $answer=Read-Host "$label [$options]"
+            $verdict=switch ($answer) {'P' {'Pass'} 'F' {'Fail'} 'N' {if ($name -eq 'camera' -and (Read-Host 'Confirm there is physically no webcam, not a shutter or driver issue [y/N]') -eq 'y') {'NotFitted'}}}
+            if ($verdict) {
+                $record=Set-ItadLaptopResult $State @{Test=$name;Result=$verdict;ConfirmedAbsent=($verdict -eq 'NotFitted')} -ManualFallback
+                Add-ItadTrace 'LaptopHardware' @{Test=$name;Result=$record}
+            }
+        }
+    }
+    function Show-ItadLaptopHardware($State) {
+        $folder=$null;$process=$null;$hostInfo=$null;$keepFolder=$false
+        $State.LastOpenedUtc=[datetime]::UtcNow.ToString('o')
+        $State.LastOutcome='Unavailable'
+        try {
+            $candidates=@()
+            foreach ($base in @(${env:ProgramFiles(x86)},$env:ProgramFiles,$env:LOCALAPPDATA)) {
+                if ($base) {$candidates+=Join-Path $base 'Microsoft\Edge\Application\msedge.exe'}
+            }
+            $edge=@($candidates | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1)
+            if (-not $edge.Count) {throw 'Microsoft Edge was not found. No browser will be downloaded.'}
+            $folder=Join-Path ([IO.Path]::GetTempPath()) ('ITAD-Laptop-QA-'+[guid]::NewGuid().ToString('N'))
+            [void][IO.Directory]::CreateDirectory($folder)
+            $profile=Join-Path $folder 'profile'
+            $htmlPath=Join-Path $folder 'laptop-qa.html'
+            $bytes=Get-ItadLaptopPage
+            [IO.File]::WriteAllBytes($htmlPath,$bytes)
+            $hostInfo=New-ItadLaptopListener
+            Show-ItadSection 'LAPTOP HARDWARE'
+            Show-ItadText 'Use built-in display, speakers, camera and touchpad. Alt+Tab if needed.' Cyan
+            if ($hostInfo) {
+                $State.Mode='Loopback'
+                Show-ItadText 'Confirm each test in the window; Finish returns here. Esc in console exits without inferring results.' Cyan
+                $process=Start-ItadLaptopEdge $edge[0] $hostInfo.Uri $profile
+                try {$run=Invoke-ItadLaptopHost $hostInfo $bytes $State $process}
+                finally {$hostInfo.Listener.Close();$hostInfo=$null}
+                $State.LastOutcome=$run.Outcome
+                if ($run.Outcome -eq 'NoPage') {
+                    Show-ItadText 'Local bridge did not receive a page request. Close the app before opening the offline fallback.' Yellow
+                    [void](Read-Host 'Press Enter after closing the window')
+                    if (-not $process.HasExited) {throw 'Browser still running. Close it and retry H.'}
+                    $process.Dispose();$process=$null
+                } else {
+                    if (-not $process.HasExited) {
+                        Show-ItadText 'Close the laptop QA window to release its camera/audio resources.' Cyan
+                        [void](Read-Host 'Press Enter after closing the window')
+                    }
+                    return
+                }
+            }
+            # Known-working pilot file mode. The fallback does not claim automated observations.
+            $State.Mode='FileFallback'
+            Show-ItadText 'Offline browser mode: results must be confirmed individually here after the window closes.' Yellow
+            $profile=Join-Path $folder 'offline-profile'
+            $process=Start-ItadLaptopEdge $edge[0] ([uri]$htmlPath).AbsoluteUri $profile
+            [void](Read-Host 'Run your tests, close the window, then press Enter here')
+            if (-not $process.HasExited) {
+                [void](Read-Host 'Close the laptop test window before entering results, then press Enter')
+            }
+            if (-not $process.HasExited) {throw 'Browser still running; no fallback results inferred.'}
+            Read-ItadLaptopFallback $State
+            $State.LastOutcome='ConsoleConfirmed'
+        } catch {
+            $State.LastOutcome='Unavailable'
+            Show-ItadText ('Laptop test unavailable: '+$_.Exception.Message) Yellow
+        } finally {
+            if ($hostInfo) {try {$hostInfo.Listener.Close()} catch {}}
+            if ($process) {
+                try {$keepFolder=-not $process.HasExited} catch {$keepFolder=$true}
+                $process.Dispose()
+            }
+            if ($folder) {
+                if ($keepFolder) {Show-ItadText "Browser still running; private temporary folder retained: $folder" Yellow}
+                else {try {Remove-Item -LiteralPath $folder -Force -Recurse -ErrorAction Stop} catch {Show-ItadText "Temporary folder could not be fully removed: $folder" Yellow}}
+            }
+            Add-ItadTrace 'LaptopHardwareSession' @{Mode=$State.Mode;Outcome=$State.LastOutcome;Tests=(Get-ItadLaptopPublicState $State)}
+        }
+    }
+    # Embedded UI only: Base64 preserves exact HTML bytes in raw-download / IEX use.
+    function Get-ItadLaptopPage {
+        $pageData=@(
+            'PCFkb2N0eXBlIGh0bWw+CjxodG1sIGxhbmc9ImVuIj4KPGhlYWQ+CjxtZXRhIGNoYXJzZXQ9InV0Zi04Ij4KPG1ldGEgbmFtZT0i'
+            'dmlld3BvcnQiIGNvbnRlbnQ9IndpZHRoPWRldmljZS13aWR0aCxpbml0aWFsLXNjYWxlPTEiPgo8bWV0YSBodHRwLWVxdWl2PSJD'
+            'b250ZW50LVNlY3VyaXR5LVBvbGljeSIgY29udGVudD0iZGVmYXVsdC1zcmMgJ25vbmUnOyBzdHlsZS1zcmMgJ3Vuc2FmZS1pbmxp'
+            'bmUnOyBzY3JpcHQtc3JjICd1bnNhZmUtaW5saW5lJzsgbWVkaWEtc3JjIGJsb2I6OyBpbWctc3JjIGRhdGE6OyBjb25uZWN0LXNy'
+            'YyAnc2VsZic7IGJhc2UtdXJpICdub25lJzsgZm9ybS1hY3Rpb24gJ25vbmUnIj4KPHRpdGxlPklUQUQgfCBMYXB0b3AgaGFyZHdh'
+            'cmU8L3RpdGxlPgo8c3R5bGU+Cjpyb290e2NvbG9yLXNjaGVtZTpkYXJrO2ZvbnQtZmFtaWx5OiJTZWdvZSBVSSIsQXJpYWwsc2Fu'
+            'cy1zZXJpZjstLWJnOiMxMDE1MWI7LS1wYW5lbDojMWIyNDJmOy0tZWRnZTojMzc0NTU1Oy0tdHh0OiNlNGVkZjY7LS1tdXRlZDoj'
+            'OWVhZmMxOy0tY3lhbjojNjVkN2U3Oy0tZ3JlZW46IzgwZDc5YTstLXJlZDojZmY5OTk5Oy0tYW1iZXI6I2VhYzQ3Yn0KKntib3gt'
+            'c2l6aW5nOmJvcmRlci1ib3h9Ym9keXttYXJnaW46MDtiYWNrZ3JvdW5kOnZhcigtLWJnKTtjb2xvcjp2YXIoLS10eHQpO2ZvbnQt'
+            'c2l6ZToxNXB4fW1haW57bWF4LXdpZHRoOjEwMTBweDttYXJnaW46YXV0bztwYWRkaW5nOjI0cHh9CmhlYWRlcntkaXNwbGF5OmZs'
+            'ZXg7anVzdGlmeS1jb250ZW50OnNwYWNlLWJldHdlZW47YWxpZ24taXRlbXM6Y2VudGVyO2dhcDoxMnB4O2JvcmRlci1ib3R0b206'
+            'MXB4IHNvbGlkIHZhcigtLWVkZ2UpO3BhZGRpbmctYm90dG9tOjE1cHg7bWFyZ2luLWJvdHRvbToyMnB4fWgxe2ZvbnQtc2l6ZToy'
+            'MXB4O2xldHRlci1zcGFjaW5nOi4wMzVlbTttYXJnaW46MDtmb250LXdlaWdodDo2NTB9aDJ7Zm9udC1zaXplOjIycHg7bWFyZ2lu'
+            'OjAgMCAxMHB4fWgze2ZvbnQtc2l6ZToxNnB4O21hcmdpbjowIDAgOHB4fS5tdXRlZHtjb2xvcjp2YXIoLS1tdXRlZCk7bGluZS1o'
+            'ZWlnaHQ6MS41fS5zdWJ7Zm9udC1zaXplOjEzcHg7Y29sb3I6dmFyKC0tbXV0ZWQpfS5waWxvdHtjb2xvcjp2YXIoLS1jeWFuKTtm'
+            'b250LXNpemU6MTJweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWVkZ2UpO2JvcmRlci1yYWRpdXM6MjBweDtwYWRkaW5nOjVweCAx'
+            'MHB4O3doaXRlLXNwYWNlOm5vd3JhcH0KLmdyaWR7ZGlzcGxheTpncmlkO2dyaWQtdGVtcGxhdGUtY29sdW1uczpyZXBlYXQoMixt'
+            'aW5tYXgoMCwxZnIpKTtnYXA6MTJweH0udGlsZXtiYWNrZ3JvdW5kOnZhcigtLXBhbmVsKTtib3JkZXI6MXB4IHNvbGlkIHZhcigt'
+            'LWVkZ2UpO2JvcmRlci1yYWRpdXM6OXB4O3RleHQtYWxpZ246bGVmdDtwYWRkaW5nOjE3cHg7Y29sb3I6dmFyKC0tdHh0KTttaW4t'
+            'aGVpZ2h0OjExNnB4O2Rpc3BsYXk6ZmxleDtmbGV4LWRpcmVjdGlvbjpjb2x1bW47Z2FwOjhweDtjdXJzb3I6cG9pbnRlcn0KLnRp'
+            'bGUgc3Ryb25ne2ZvbnQtc2l6ZToxOHB4O2ZvbnQtd2VpZ2h0OjY1MH0udGlsZTpob3ZlciwudGlsZTpmb2N1cy12aXNpYmxle2Jv'
+            'cmRlci1jb2xvcjp2YXIoLS1jeWFuKTtiYWNrZ3JvdW5kOiMyMjMwM2Q7b3V0bGluZToycHggc29saWQgIzY1ZDdlNzQ0O291dGxp'
+            'bmUtb2Zmc2V0OjFweH0uc3RhdHVze2ZvbnQtc2l6ZToxMnB4O2NvbG9yOnZhcigtLWFtYmVyKTtmb250LXdlaWdodDo2NTA7bWFy'
+            'Z2luLXRvcDphdXRvfS5zdGF0dXNbZGF0YS1yZXN1bHQ9IlBhc3MiXXtjb2xvcjp2YXIoLS1ncmVlbil9LnN0YXR1c1tkYXRhLXJl'
+            'c3VsdD0iRmFpbCJde2NvbG9yOnZhcigtLXJlZCl9Ci50b29sYmFye2Rpc3BsYXk6ZmxleDtnYXA6OXB4O2FsaWduLWl0ZW1zOmNl'
+            'bnRlcjtmbGV4LXdyYXA6d3JhcDttYXJnaW46MTJweCAwfS50b29sYmFyIGJ1dHRvbiwuYnRue2ZvbnQ6aW5oZXJpdDtib3JkZXI6'
+            'MXB4IHNvbGlkIHZhcigtLWVkZ2UpO2JhY2tncm91bmQ6IzIzMzAzZDtib3JkZXItcmFkaXVzOjZweDtwYWRkaW5nOjEwcHggMTVw'
+            'eDtjb2xvcjp2YXIoLS10eHQpO2N1cnNvcjpwb2ludGVyfS50b29sYmFyIGJ1dHRvbjpob3ZlciwuYnRuOmhvdmVye2JvcmRlci1j'
+            'b2xvcjp2YXIoLS1jeWFuKX1idXR0b246Zm9jdXMtdmlzaWJsZXtvdXRsaW5lOjJweCBzb2xpZCB2YXIoLS1jeWFuKTtvdXRsaW5l'
+            'LW9mZnNldDozcHh9YnV0dG9uOmRpc2FibGVke29wYWNpdHk6LjQ1O2N1cnNvcjpub3QtYWxsb3dlZH0udG9vbGJhciAucGFzc3ti'
+            'b3JkZXItY29sb3I6IzQzN2I1MDtjb2xvcjp2YXIoLS1ncmVlbil9LnRvb2xiYXIgLmZhaWx7Ym9yZGVyLWNvbG9yOiM4YzQ1NDU7'
+            'Y29sb3I6dmFyKC0tcmVkKX0udG9vbGJhciAuYmFja3ttYXJnaW4tbGVmdDphdXRvfS5tZXNzYWdle2NvbG9yOnZhcigtLW11dGVk'
+            'KTtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWVkZ2UpO2JvcmRlci1yYWRpdXM6NnB4O3BhZGRpbmc6MTJweDttaW4taGVpZ2h0OjQy'
+            'cHg7bGluZS1oZWlnaHQ6MS41fS5tZXNzYWdlLmVycm9ye2NvbG9yOnZhcigtLXJlZCl9LnRlc3R7YmFja2dyb3VuZDp2YXIoLS1w'
+            'YW5lbCk7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1lZGdlKTtib3JkZXItcmFkaXVzOjlweDtwYWRkaW5nOjE4cHh9LnJlc3VsdGJh'
+            'cnttYXJnaW4tdG9wOjE3cHg7Ym9yZGVyLXRvcDoxcHggc29saWQgdmFyKC0tZWRnZSk7cGFkZGluZy10b3A6MTBweH0ucmVzdWx0'
+            'YmFyIC5iYWNre21hcmdpbi1sZWZ0OmF1dG99Zm9vdGVye21hcmdpbi10b3A6MTZweDtjb2xvcjp2YXIoLS1tdXRlZCk7Zm9udC1z'
+            'aXplOjEycHg7bGluZS1oZWlnaHQ6MS42fS5zY3JlZW5Td2F0Y2h7aGVpZ2h0OjEzNXB4O2JvcmRlci1yYWRpdXM6NnB4O2JhY2tn'
+            'cm91bmQ6bGluZWFyLWdyYWRpZW50KDkwZGVnLCNmZmYgMCAyMCUsIzAwMCAyMCUgNDAlLHJlZCA0MCUgNjAlLCMwZjAgNjAlIDgw'
+            'JSxibHVlIDgwJSk7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1lZGdlKX0KI2xjZEZpbGx7ZGlzcGxheTpub25lO2JhY2tncm91bmQ6'
+            'I2ZmZjtwb3NpdGlvbjpmaXhlZDtpbnNldDowO3dpZHRoOjEwMCU7aGVpZ2h0OjEwMCU7Y3Vyc29yOm5vbmU7ei1pbmRleDo5OTl9'
+            'I2xjZEZpbGw6ZnVsbHNjcmVlbntkaXNwbGF5OmJsb2NrO3dpZHRoOjEwMHZ3O2hlaWdodDoxMDB2aH0KLmF1ZGlvLWdyaWR7ZGlz'
+            'cGxheTpncmlkO2dyaWQtdGVtcGxhdGUtY29sdW1uczpyZXBlYXQoMywxZnIpO2dhcDo5cHg7bWFyZ2luOjE1cHggMH0uYXVkaW8t'
+            'Z3JpZCBidXR0b257Zm9udDppbmhlcml0O2JvcmRlcjoxcHggc29saWQgdmFyKC0tZWRnZSk7Ym9yZGVyLXJhZGl1czo4cHg7YmFj'
+            'a2dyb3VuZDojMjUzMzQyO2NvbG9yOnZhcigtLXR4dCk7cGFkZGluZzoyMHB4IDhweDtjdXJzb3I6cG9pbnRlcn0uYXVkaW8tZ3Jp'
+            'ZCBidXR0b25bZGF0YS1wbGF5ZWQ9InRydWUiXXtib3JkZXItY29sb3I6IzQzN2I1MDtjb2xvcjp2YXIoLS1ncmVlbil9Ci5jYW1l'
+            'cmEtd3JhcHtiYWNrZ3JvdW5kOiMwODBjMTE7bWF4LXdpZHRoOjY0MHB4O2FzcGVjdC1yYXRpbzoxNi85O21hcmdpbjoxMnB4IGF1'
+            'dG87Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1lZGdlKTtib3JkZXItcmFkaXVzOjdweDtwb3NpdGlvbjpyZWxhdGl2ZTtvdmVyZmxv'
+            'dzpoaWRkZW47ZGlzcGxheTpncmlkO3BsYWNlLWl0ZW1zOmNlbnRlcn0uY2FtZXJhLXdyYXAgdmlkZW97d2lkdGg6MTAwJTtoZWln'
+            'aHQ6MTAwJTtvYmplY3QtZml0OmNvbnRhaW47YmFja2dyb3VuZDojMDgwYzExfS5jYW1lcmEtd3JhcCAucGxhY2Vob2xkZXJ7cG9z'
+            'aXRpb246YWJzb2x1dGU7aW5zZXQ6MDtkaXNwbGF5OmdyaWQ7cGxhY2UtaXRlbXM6Y2VudGVyO2NvbG9yOnZhcigtLW11dGVkKTtw'
+            'b2ludGVyLWV2ZW50czpub25lfS5jYW1lcmEtd3JhcDpoYXModmlkZW9bZGF0YS1saXZlPSJ0cnVlIl0pIC5wbGFjZWhvbGRlcntk'
+            'aXNwbGF5Om5vbmV9CiNrZXlhcmVhe21hcmdpbjoxMnB4IDAgMDtwYWRkaW5nOjEycHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1l'
+            'ZGdlKTtib3JkZXItcmFkaXVzOjdweDtiYWNrZ3JvdW5kOiMxMDE4MjA7b3V0bGluZTpub25lO3VzZXItc2VsZWN0Om5vbmV9I2tl'
+            'eWFyZWE6Zm9jdXN7Ym9yZGVyLWNvbG9yOnZhcigtLWN5YW4pO2JveC1zaGFkb3c6MCAwIDAgMnB4ICM2NWQ3ZTc0NH0ua2V5cm93'
+            'e2Rpc3BsYXk6ZmxleDtnYXA6NXB4O21hcmdpbjo1cHggMDtqdXN0aWZ5LWNvbnRlbnQ6Y2VudGVyfS5rZXl7ZmxleDoxO21pbi13'
+            'aWR0aDowO2hlaWdodDozM3B4O3BhZGRpbmc6NXB4IDJweDtiYWNrZ3JvdW5kOiMyNzM2NDY7Ym9yZGVyOjFweCBzb2xpZCAjNDM1'
+            'NDZhO2JvcmRlci1yYWRpdXM6NXB4O2ZvbnQtc2l6ZToxMXB4O2Rpc3BsYXk6Z3JpZDtwbGFjZS1pdGVtczpjZW50ZXI7dGV4dC1h'
+            'bGlnbjpjZW50ZXI7Y29sb3I6dmFyKC0tdHh0KX0ud2lkZXtmbGV4OjEuNn0uc3BhY2V7ZmxleDo1fS5rZXkuc2VlbntiYWNrZ3Jv'
+            'dW5kOiMyNTRkMzY7Ym9yZGVyLWNvbG9yOiM0Yzg0NjA7Y29sb3I6I2JhZjRjYX0ua2V5LmRvd257YmFja2dyb3VuZDojM2M4Mzk3'
+            'O2NvbG9yOndoaXRlO2JvcmRlci1jb2xvcjojN2FlOGZhfS5tb3VzZXBhZHtiYWNrZ3JvdW5kOiMxNjIxMmM7Ym9yZGVyOjFweCBz'
+            'b2xpZCB2YXIoLS1lZGdlKTtib3JkZXItcmFkaXVzOjZweDtwYWRkaW5nOjE1cHg7bWFyZ2luLXRvcDoxMHB4O3RleHQtYWxpZ246'
+            'Y2VudGVyO2NvbG9yOnZhcigtLW11dGVkKX0KI2tleUxheW91dC53aXRoTnVtcGFke2Rpc3BsYXk6Z3JpZDtncmlkLXRlbXBsYXRl'
+            'LWNvbHVtbnM6bWlubWF4KDAsMWZyKSAxODRweDthbGlnbi1pdGVtczpzdGFydDtnYXA6MTJweH0ja2V5c3ttaW4td2lkdGg6MH0j'
+            'a2V5TnVtcGFke2Rpc3BsYXk6Z3JpZDtncmlkLXRlbXBsYXRlLWNvbHVtbnM6cmVwZWF0KDQsbWlubWF4KDAsMWZyKSk7Z3JpZC10'
+            'ZW1wbGF0ZS1yb3dzOnJlcGVhdCg1LDMzcHgpO2dhcDo1cHg7bWFyZ2luOjVweCAwfSNrZXlOdW1wYWQgLmtleXtoZWlnaHQ6YXV0'
+            'bzttaW4taGVpZ2h0OjB9Lm1vdXNlLWluZGljYXRvcnN7ZGlzcGxheTpmbGV4O2p1c3RpZnktY29udGVudDpjZW50ZXI7Z2FwOjZw'
+            'eDtmbGV4LXdyYXA6d3JhcDttYXJnaW4tdG9wOjExcHh9Lm1vdXNlLWluZGljYXRvcntmbGV4OjE7bWluLXdpZHRoOjgwcHg7Ym9y'
+            'ZGVyOjFweCBzb2xpZCB2YXIoLS1lZGdlKTtib3JkZXItcmFkaXVzOjVweDtwYWRkaW5nOjZweCA4cHg7YmFja2dyb3VuZDojMjcz'
+            'NjQ2O2NvbG9yOnZhcigtLW11dGVkKTtmb250LXNpemU6MTJweH0ubW91c2UtaW5kaWNhdG9yLnNlZW57YmFja2dyb3VuZDojMjU0'
+            'ZDM2O2JvcmRlci1jb2xvcjojNGM4NDYwO2NvbG9yOiNiYWY0Y2F9QG1lZGlhKG1heC13aWR0aDo4MjBweCl7I2tleUxheW91dC53'
+            'aXRoTnVtcGFke2dyaWQtdGVtcGxhdGUtY29sdW1uczoxZnJ9I2tleU51bXBhZHttYXgtd2lkdGg6MjMwcHg7d2lkdGg6MTAwJTtq'
+            'dXN0aWZ5LXNlbGY6ZW5kfX0KW2hpZGRlbl17ZGlzcGxheTpub25lIWltcG9ydGFudH1AbWVkaWEobWF4LXdpZHRoOjYwMHB4KXsu'
+            'Z3JpZHtncmlkLXRlbXBsYXRlLWNvbHVtbnM6MWZyfW1haW57cGFkZGluZzoxMnB4fS5rZXl7Zm9udC1zaXplOjlweH0ua2V5cm93'
+            'e2dhcDoycHh9fQo8L3N0eWxlPgo8L2hlYWQ+Cjxib2R5Pgo8bWFpbj4KPGhlYWRlcj48aDE+SVRBRCAvIExBUFRPUCBRQTwvaDE+'
+            'PHNwYW4gY2xhc3M9InBpbG90Ij5XaW5kb3dzIGhhcmR3YXJlIFFBPC9zcGFuPjwvaGVhZGVyPgo8ZGl2IGNsYXNzPSJtZXNzYWdl'
+            'IiBpZD0ic2F2ZVN0YXR1cyIgYXJpYS1saXZlPSJwb2xpdGUiPkNvbm5lY3RpbmcgdG8gdGhlIGJlbmNoLi4uPC9kaXY+CjxzZWN0'
+            'aW9uIGlkPSJob21lIj4KPGRpdiBjbGFzcz0iZ3JpZCI+CjxidXR0b24gY2xhc3M9InRpbGUiIGRhdGEtb3Blbj0iZGlzcGxheSI+'
+            'PHN0cm9uZz5MQ0QgdGVzdDwvc3Ryb25nPjxzcGFuIGNsYXNzPSJtdXRlZCI+RnVsbHNjcmVlbiBibGFjaywgd2hpdGUgYW5kIFJH'
+            'Qjwvc3Bhbj48c3BhbiBjbGFzcz0ic3RhdHVzIiBpZD0ic3RhdHVzLWRpc3BsYXkiPk5vdCB0ZXN0ZWQ8L3NwYW4+PC9idXR0b24+'
+            'CjxidXR0b24gY2xhc3M9InRpbGUiIGRhdGEtb3Blbj0iYXVkaW8iPjxzdHJvbmc+U3BlYWtlciB0ZXN0PC9zdHJvbmc+PHNwYW4g'
+            'Y2xhc3M9Im11dGVkIj5MZWZ0LCBib3RoLCByaWdodCBjaGFubmVsczwvc3Bhbj48c3BhbiBjbGFzcz0ic3RhdHVzIiBpZD0ic3Rh'
+            'dHVzLWF1ZGlvIj5Ob3QgdGVzdGVkPC9zcGFuPjwvYnV0dG9uPgo8YnV0dG9uIGNsYXNzPSJ0aWxlIiBkYXRhLW9wZW49ImNhbWVy'
+            'YSI+PHN0cm9uZz5XZWJjYW0gdGVzdDwvc3Ryb25nPjxzcGFuIGNsYXNzPSJtdXRlZCI+TGl2ZSBwcmV2aWV3LCBzdGFydCBhbmQg'
+            'c3RvcDwvc3Bhbj48c3BhbiBjbGFzcz0ic3RhdHVzIiBpZD0ic3RhdHVzLWNhbWVyYSI+Tm90IHRlc3RlZDwvc3Bhbj48L2J1dHRv'
+            'bj4KPGJ1dHRvbiBjbGFzcz0idGlsZSIgZGF0YS1vcGVuPSJpbnB1dCI+PHN0cm9uZz5LZXlib2FyZCAvIHRvdWNocGFkPC9zdHJv'
+            'bmc+PHNwYW4gY2xhc3M9Im11dGVkIj5PcHRpb25hbCBXaW5kb3dzIGlucHV0IGNoZWNrPC9zcGFuPjxzcGFuIGNsYXNzPSJzdGF0'
+            'dXMiIGlkPSJzdGF0dXMtaW5wdXQiPk5vdCB0ZXN0ZWQ8L3NwYW4+PC9idXR0b24+CjwvZGl2Pgo8Zm9vdGVyPkxDRCwgc3BlYWtl'
+            'cnMgYW5kIHdlYmNhbSByZXF1aXJlIHRlY2huaWNpYW4gY29uZmlybWF0aW9uLiBJbnB1dCBpcyBvcHRpb25hbCAoQWlrZW4gY292'
+            'ZXJzIGZ1bGwga2V5Ym9hcmQgdGVzdGluZykuIE5vIHBob3RvcywgcmVjb3JkaW5ncyBvciByYXcga2V5c3Ryb2tlcyBhcmUgc2F2'
+            'ZWQuPC9mb290ZXI+CjxkaXYgY2xhc3M9InRvb2xiYXIiPjxidXR0b24gaWQ9ImZpbmlzaFFhIj5GaW5pc2ggLyByZXR1cm4gdG8g'
+            'YmVuY2g8L2J1dHRvbj48L2Rpdj4KPC9zZWN0aW9uPgo8c2VjdGlvbiBpZD0iZGlzcGxheSIgY2xhc3M9InRlc3QiIGhpZGRlbj4K'
+            'PGgyPkxDRCB0ZXN0PC9oMj48cCBjbGFzcz0ibXV0ZWQiPkluc3BlY3QgdGhlIGJ1aWx0LWluIHBhbmVsLiBDbGljayBvciBwcmVz'
+            'cyBTcGFjZSB0byBhZHZhbmNlOyBFc2NhcGUgZXhpdHMgZnVsbHNjcmVlbi48L3A+CjxkaXYgY2xhc3M9InNjcmVlblN3YXRjaCIg'
+            'YXJpYS1oaWRkZW49InRydWUiPjwvZGl2Pgo8ZGl2IGNsYXNzPSJ0b29sYmFyIj48YnV0dG9uIGlkPSJidyI+QmxhY2sgLyB3aGl0'
+            'ZTwvYnV0dG9uPjxidXR0b24gaWQ9InJnYiI+UkdCPC9idXR0b24+PC9kaXY+CjxkaXYgaWQ9ImxjZE1lc3NhZ2UiIGNsYXNzPSJt'
+            'ZXNzYWdlIiBhcmlhLWxpdmU9InBvbGl0ZSI+Q2hvb3NlIGEgcGF0dGVybiBzZXF1ZW5jZS48L2Rpdj4KPGRpdiBjbGFzcz0idG9v'
+            'bGJhciByZXN1bHRiYXIiPjxidXR0b24gY2xhc3M9InBhc3MiIGRhdGEtcmVzdWx0PSJQYXNzIiBkaXNhYmxlZD5QYXNzPC9idXR0'
+            'b24+PGJ1dHRvbiBjbGFzcz0iZmFpbCIgZGF0YS1yZXN1bHQ9IkZhaWwiPkZhaWw8L2J1dHRvbj48YnV0dG9uIGNsYXNzPSJiYWNr'
+            'IiBkYXRhLWJhY2s+QmFjazwvYnV0dG9uPjwvZGl2Pgo8L3NlY3Rpb24+CjxzZWN0aW9uIGlkPSJhdWRpbyIgY2xhc3M9InRlc3Qi'
+            'IGhpZGRlbj4KPGgyPlNwZWFrZXIgdGVzdDwvaDI+PHAgY2xhc3M9Im11dGVkIj5EaXNjb25uZWN0IGhlYWRwaG9uZXMgYW5kIGV4'
+            'dGVybmFsIGF1ZGlvLiBDb25maXJtIHRoZSBzb3VuZCBpcyBjb21pbmcgZnJvbSB0aGUgbGFwdG9wIHNwZWFrZXJzLiBFYWNoIHRv'
+            'bmUgaXMgYWJvdXQgb25lIHNlY29uZC48L3A+CjxkaXYgY2xhc3M9ImF1ZGlvLWdyaWQiPjxidXR0b24gZGF0YS1jaGFubmVsPSJs'
+            'ZWZ0Ij5QbGF5IGxlZnQ8L2J1dHRvbj48YnV0dG9uIGRhdGEtY2hhbm5lbD0iYm90aCI+UGxheSBib3RoPC9idXR0b24+PGJ1dHRv'
+            'biBkYXRhLWNoYW5uZWw9InJpZ2h0Ij5QbGF5IHJpZ2h0PC9idXR0b24+PC9kaXY+CjxkaXYgY2xhc3M9InRvb2xiYXIiPjxidXR0'
+            'b24gaWQ9ImF1ZGlvU3RvcCI+U3RvcCBwbGF5YmFjazwvYnV0dG9uPjwvZGl2Pgo8ZGl2IGlkPSJhdWRpb01lc3NhZ2UiIGNsYXNz'
+            'PSJtZXNzYWdlIiBhcmlhLWxpdmU9InBvbGl0ZSI+VXNlIHRoZSBkZWZhdWx0IFdpbmRvd3Mgb3V0cHV0IGRldmljZS4gS2VlcCB0'
+            'aGUgdm9sdW1lIGF0IGEgY29tZm9ydGFibGUgbGV2ZWwuPC9kaXY+CjxkaXYgY2xhc3M9InRvb2xiYXIgcmVzdWx0YmFyIj48YnV0'
+            'dG9uIGNsYXNzPSJwYXNzIiBkYXRhLXJlc3VsdD0iUGFzcyIgZGlzYWJsZWQ+UGFzczwvYnV0dG9uPjxidXR0b24gY2xhc3M9ImZh'
+            'aWwiIGRhdGEtcmVzdWx0PSJGYWlsIj5GYWlsPC9idXR0b24+PGJ1dHRvbiBjbGFzcz0iYmFjayIgZGF0YS1iYWNrPkJhY2s8L2J1'
+            'dHRvbj48L2Rpdj4KPC9zZWN0aW9uPgo8c2VjdGlvbiBpZD0iY2FtZXJhIiBjbGFzcz0idGVzdCIgaGlkZGVuPgo8aDI+V2ViY2Ft'
+            'IHRlc3Q8L2gyPgo8ZGl2IGNsYXNzPSJjYW1lcmEtd3JhcCI+PHZpZGVvIGlkPSJwcmV2aWV3IiBhdXRvcGxheSBtdXRlZCBwbGF5'
+            'c2lubGluZT48L3ZpZGVvPjxkaXYgY2xhc3M9InBsYWNlaG9sZGVyIj5DYW1lcmEgb2ZmIC8gd2FpdGluZyBmb3IgdmlkZW88L2Rp'
+            'dj48L2Rpdj4KPGRpdiBjbGFzcz0idG9vbGJhciI+PGJ1dHRvbiBpZD0iY2FtZXJhT24iPldlYmNhbSBvbjwvYnV0dG9uPjxidXR0'
+            'b24gaWQ9ImNhbWVyYU9mZiI+V2ViY2FtIG9mZjwvYnV0dG9uPjxidXR0b24gaWQ9ImNhbWVyYUFic2VudCI+Tm8gYnVpbHQtaW4g'
+            'd2ViY2FtPC9idXR0b24+PC9kaXY+CjxkaXYgaWQ9ImNhbWVyYU1lc3NhZ2UiIGNsYXNzPSJtZXNzYWdlIiBhcmlhLWxpdmU9InBv'
+            'bGl0ZSI+T3BlbiB0aGUgcHJpdmFjeSBzaHV0dGVyLCB0aGVuIHN0YXJ0IHRoZSBjYW1lcmEuIEFsbG93IGFjY2VzcyBpZiB0aGUg'
+            'YnJvd3NlciBhc2tzLjwvZGl2Pgo8ZGl2IGNsYXNzPSJ0b29sYmFyIHJlc3VsdGJhciI+PGJ1dHRvbiBjbGFzcz0icGFzcyIgZGF0'
+            'YS1yZXN1bHQ9IlBhc3MiIGRpc2FibGVkPlBhc3M8L2J1dHRvbj48YnV0dG9uIGNsYXNzPSJmYWlsIiBkYXRhLXJlc3VsdD0iRmFp'
+            'bCI+RmFpbDwvYnV0dG9uPjxidXR0b24gY2xhc3M9ImJhY2siIGRhdGEtYmFjaz5CYWNrPC9idXR0b24+PC9kaXY+Cjwvc2VjdGlv'
+            'bj4KPHNlY3Rpb24gaWQ9ImlucHV0IiBjbGFzcz0idGVzdCIgaGlkZGVuPgo8aDI+S2V5Ym9hcmQgLyB0b3VjaHBhZDwvaDI+PHAg'
+            'Y2xhc3M9Im11dGVkIj5Vc2UgdGhlIGJ1aWx0LWluIHRvdWNocGFkLCBub3QgYW4gZXh0ZXJuYWwgbW91c2UuIE1vdmUgdGhlIHBv'
+            'aW50ZXIsIHRhcCBvciBwcmVzcyBmb3IgcHJpbWFyeSBjbGljaywgdHdvLWZpbmdlciB0YXAgb3IgcHJlc3MgdGhlIGxvd2VyLXJp'
+            'Z2h0IGNvcm5lciBmb3Igc2Vjb25kYXJ5IGNsaWNrLCBhbmQgc2xpZGUgdHdvIGZpbmdlcnMgdG8gc2Nyb2xsLiBNaWRkbGUgY2xp'
+            'Y2sgLyBsZWZ0K3JpZ2h0IGFyZSBvcHRpb25hbDsgZ2VzdHVyZXMgdmFyeSBieSBkcml2ZXIuIFByZXNzIGEgZmV3IGtleXMgaW4g'
+            'dGhlIGtleWJvYXJkIGFyZWEgaWYgZGVzaXJlZC48L3A+CjxkaXYgY2xhc3M9InRvb2xiYXIiPjxidXR0b24gaWQ9InRvZ2dsZU51'
+            'bXBhZCIgYXJpYS1jb250cm9scz0ia2V5TnVtcGFkIiBhcmlhLXByZXNzZWQ9ImZhbHNlIj5TaG93IG51bXBhZDwvYnV0dG9uPjxi'
+            'dXR0b24gaWQ9InJlc2V0S2V5cyI+UmVzZXQ8L2J1dHRvbj48L2Rpdj4KPGRpdiBpZD0ia2V5YXJlYSIgdGFiaW5kZXg9IjAiIGFy'
+            'aWEtbGFiZWw9IktleWJvYXJkIHRlc3QgYXJlYS4gQ2xpY2sgaGVyZSB0aGVuIHByZXNzIGtleXMuIENsaWNrIG91dHNpZGUgdG8g'
+            'bGVhdmUuIj48ZGl2IGlkPSJrZXlMYXlvdXQiPjxkaXYgaWQ9ImtleXMiPjwvZGl2PjxkaXYgaWQ9ImtleU51bXBhZCIgYXJpYS1s'
+            'YWJlbD0iTnVtZXJpYyBrZXlwYWQiIGhpZGRlbj48L2Rpdj48L2Rpdj48ZGl2IGNsYXNzPSJtb3VzZXBhZCIgaWQ9Im1vdXNlcGFk'
+            'Ij5Nb3ZlLCB0YXAsIHJpZ2h0LWNsaWNrIGFuZCBzY3JvbGwgaGVyZS48ZGl2IGNsYXNzPSJtb3VzZS1pbmRpY2F0b3JzIj48ZGl2'
+            'IGNsYXNzPSJtb3VzZS1pbmRpY2F0b3IiIGlkPSJtb3ZlbWVudFJlc3VsdCI+TW92ZW1lbnQ8L2Rpdj48ZGl2IGNsYXNzPSJtb3Vz'
+            'ZS1pbmRpY2F0b3IiIGlkPSJjbGlja0xlZnQiPlByaW1hcnk8L2Rpdj48ZGl2IGNsYXNzPSJtb3VzZS1pbmRpY2F0b3IiIGlkPSJj'
+            'bGlja1JpZ2h0Ij5TZWNvbmRhcnk8L2Rpdj48ZGl2IGNsYXNzPSJtb3VzZS1pbmRpY2F0b3IiIGlkPSJzY3JvbGxSZXN1bHQiPlNj'
+            'cm9sbDwvZGl2PjwvZGl2PjxkaXYgY2xhc3M9Im1vdXNlLWluZGljYXRvcnMiPjxkaXYgY2xhc3M9Im1vdXNlLWluZGljYXRvciIg'
+            'aWQ9ImNsaWNrTWlkZGxlIj5NaWRkbGUgKG9wdGlvbmFsKTwvZGl2PjxkaXYgY2xhc3M9Im1vdXNlLWluZGljYXRvciIgaWQ9ImNo'
+            'b3JkUmVzdWx0Ij5MZWZ0ICsgcmlnaHQgKG9wdGlvbmFsKTwvZGl2PjwvZGl2PjwvZGl2PjwvZGl2Pgo8ZGl2IGNsYXNzPSJtZXNz'
+            'YWdlIiBpZD0iaW5wdXRNZXNzYWdlIiBhcmlhLWxpdmU9InBvbGl0ZSI+Tm8gaW5wdXQgdGVzdGVkIHlldC4gU29tZSBmaXJtd2Fy'
+            'ZSBvciBXaW5kb3dzIHNob3J0Y3V0cyBtYXkgbm90IGJlIHZpc2libGUgaGVyZS48L2Rpdj4KPGRpdiBjbGFzcz0idG9vbGJhciBy'
+            'ZXN1bHRiYXIiPjxidXR0b24gY2xhc3M9InBhc3MiIGRhdGEtcmVzdWx0PSJQYXNzIiBkaXNhYmxlZD5QYXNzPC9idXR0b24+PGJ1'
+            'dHRvbiBjbGFzcz0iZmFpbCIgZGF0YS1yZXN1bHQ9IkZhaWwiPkZhaWw8L2J1dHRvbj48YnV0dG9uIGNsYXNzPSJiYWNrIiBkYXRh'
+            'LWJhY2s+QmFjazwvYnV0dG9uPjwvZGl2Pgo8L3NlY3Rpb24+CjwvbWFpbj4KPGRpdiBpZD0ibGNkRmlsbCIgYXJpYS1sYWJlbD0i'
+            'RnVsbHNjcmVlbiBjb2xvcjsgY2xpY2sgb3IgU3BhY2UgdG8gYWR2YW5jZSI+PC9kaXY+CjxzY3JpcHQ+CiJ1c2Ugc3RyaWN0IjsK'
+            'Y29uc3QgYnlJZD1pZD0+ZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoaWQpOwpjb25zdCBwYW5lbHM9WyJkaXNwbGF5IiwiYXVkaW8i'
+            'LCJjYW1lcmEiLCJpbnB1dCJdOwpjb25zdCBvdXRjb21lcz1PYmplY3QuZnJvbUVudHJpZXMocGFuZWxzLm1hcChrPT5baywiTm90'
+            'VGVzdGVkIl0pKTsKY29uc3QgY29ubmVjdGVkPWxvY2F0aW9uLnByb3RvY29sPT09Imh0dHA6IiYmbG9jYXRpb24uaG9zdG5hbWU9'
+            'PT0iMTI3LjAuMC4xIjsKbGV0IHNhdmluZz1mYWxzZSxmaW5pc2hlZD1mYWxzZTsKZnVuY3Rpb24gc2V0T3V0Y29tZSh0ZXN0LHJl'
+            'c3VsdCl7CiAgb3V0Y29tZXNbdGVzdF09cmVzdWx0OwogIGNvbnN0IHM9YnlJZCgic3RhdHVzLSIrdGVzdCk7CiAgcy50ZXh0Q29u'
+            'dGVudD1yZXN1bHQ9PT0iTm90VGVzdGVkIj8iTm90IHRlc3RlZCI6cmVzdWx0PT09Ik5vdEZpdHRlZCI/Ik5vdCBmaXR0ZWQiOnJl'
+            'c3VsdDsKICBzLmRhdGFzZXQucmVzdWx0PXJlc3VsdDsKfQphc3luYyBmdW5jdGlvbiByZXF1ZXN0KHBhdGgscGF5bG9hZCl7CiAg'
+            'Y29uc3Qgb3B0aW9ucz1wYXlsb2FkPT09dW5kZWZpbmVkP3tjYWNoZToibm8tc3RvcmUifTp7bWV0aG9kOiJQT1NUIixoZWFkZXJz'
+            'OnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24vanNvbiJ9LGJvZHk6SlNPTi5zdHJpbmdpZnkocGF5bG9hZCksY2FjaGU6Im5v'
+            'LXN0b3JlIn07CiAgY29uc3Qgcj1hd2FpdCBmZXRjaChwYXRoLG9wdGlvbnMpOwogIGlmKCFyLm9rKXRocm93IG5ldyBFcnJvcigi'
+            'QmVuY2ggcmV0dXJuZWQgSFRUUCAiK3Iuc3RhdHVzKTsKICByZXR1cm4gci5qc29uKCk7Cn0KbGV0IGFjdGl2ZT0iaG9tZSI7CmNv'
+            'bnN0IHNldE1zZz0oaWQscyxlcnJvcj1mYWxzZSk9Pntjb25zdCBlbD1ieUlkKGlkKTtlbC50ZXh0Q29udGVudD1zO2VsLmNsYXNz'
+            'TGlzdC50b2dnbGUoImVycm9yIixlcnJvcil9Owpjb25zdCBlbmFibGVQYXNzPShwYW5lbCx5ZXMpPT57ZG9jdW1lbnQucXVlcnlT'
+            'ZWxlY3RvcigiIyIrcGFuZWwrIiAucGFzcyIpLmRpc2FibGVkPSF5ZXN9OwpmdW5jdGlvbiBuYXZpZ2F0ZShwYW5lbCl7CiAgaWYo'
+            'YWN0aXZlPT09ImNhbWVyYSIpIHN0b3BDYW1lcmEoKTsKICBpZihhY3RpdmU9PT0iYXVkaW8iKSBzdG9wQXVkaW8oKTsKICBpZihh'
+            'Y3RpdmU9PT0iZGlzcGxheSIgJiYgZG9jdW1lbnQuZnVsbHNjcmVlbkVsZW1lbnQpIGRvY3VtZW50LmV4aXRGdWxsc2NyZWVuKCku'
+            'Y2F0Y2goKCk9Pnt9KTsKICBpZihhY3RpdmU9PT0iaW5wdXQiKSBjbGVhckRvd24oKTsKICBmb3IoY29uc3QgaWQgb2YgWyJob21l'
+            'IiwuLi5wYW5lbHNdKWJ5SWQoaWQpLmhpZGRlbj1pZCE9PXBhbmVsOwogIGFjdGl2ZT1wYW5lbDsKfQpkb2N1bWVudC5xdWVyeVNl'
+            'bGVjdG9yQWxsKCJbZGF0YS1vcGVuXSIpLmZvckVhY2goYj0+Yi5hZGRFdmVudExpc3RlbmVyKCJjbGljayIsKCk9Pm5hdmlnYXRl'
+            'KGIuZGF0YXNldC5vcGVuKSkpOwpkb2N1bWVudC5xdWVyeVNlbGVjdG9yQWxsKCJbZGF0YS1iYWNrXSIpLmZvckVhY2goYj0+Yi5h'
+            'ZGRFdmVudExpc3RlbmVyKCJjbGljayIsKCk9Pm5hdmlnYXRlKCJob21lIikpKTsKZnVuY3Rpb24gZXZpZGVuY2UodGVzdCl7CiAg'
+            'aWYodGVzdD09PSJkaXNwbGF5IilyZXR1cm4ge0JsYWNrV2hpdGU6bGNkRG9uZS5oYXMoImJ3IiksUmdiOmxjZERvbmUuaGFzKCJy'
+            'Z2IiKX07CiAgaWYodGVzdD09PSJhdWRpbyIpcmV0dXJuIHtMZWZ0OnBsYXllZC5oYXMoImxlZnQiKSxCb3RoOnBsYXllZC5oYXMo'
+            'ImJvdGgiKSxSaWdodDpwbGF5ZWQuaGFzKCJyaWdodCIpfTsKICBpZih0ZXN0PT09ImNhbWVyYSIpcmV0dXJuIHtGcmFtZTpjYW1l'
+            'cmFPYnNlcnZlZCxXaWR0aDpjYW1lcmFXaWR0aCxIZWlnaHQ6Y2FtZXJhSGVpZ2h0fTsKICBpZih0ZXN0PT09ImlucHV0IilyZXR1'
+            'cm4ge01vdmVkOm1vdmVkLExlZnQ6Y2xpY2tzLmhhcygwKSxSaWdodDpjbGlja3MuaGFzKDIpLFNjcm9sbDpzY3JvbGxlZCxNaWRk'
+            'bGU6Y2xpY2tzLmhhcygxKSxDaG9yZDpjaG9yZE9ic2VydmVkLEtleXNTZWVuOk1hdGgubWluKDUxMixzZWVuLnNpemUpfTsKICBy'
+            'ZXR1cm4ge307Cn0KYXN5bmMgZnVuY3Rpb24gcmVjb3JkUmVzdWx0KHRlc3QscmVzdWx0LGNvbmZpcm1lZEFic2VudD1mYWxzZSl7'
+            'CiAgaWYoc2F2aW5nfHxmaW5pc2hlZHx8IXBhbmVscy5pbmNsdWRlcyh0ZXN0KSlyZXR1cm47CiAgc2F2aW5nPXRydWU7c2V0TXNn'
+            'KCJzYXZlU3RhdHVzIiwiU2F2aW5nIHJlc3VsdC4uLiIpOwogIHRyeXsKICAgIGlmKGNvbm5lY3RlZClhd2FpdCByZXF1ZXN0KCIu'
+            'L3Jlc3VsdCIse1Rlc3Q6dGVzdCxSZXN1bHQ6cmVzdWx0LEV2aWRlbmNlOmV2aWRlbmNlKHRlc3QpLENvbmZpcm1lZEFic2VudDpj'
+            'b25maXJtZWRBYnNlbnR9KTsKICAgIHNldE91dGNvbWUodGVzdCxyZXN1bHQpO25hdmlnYXRlKCJob21lIik7CiAgICBzZXRNc2co'
+            'InNhdmVTdGF0dXMiLGNvbm5lY3RlZD8iUmVzdWx0IHJlY29yZGVkIGluIGJlbmNoIHNlc3Npb24uIjoiTG9jYWwgZGlzcGxheSBv'
+            'bmx5LiBSZWNvcmQgcmVzdWx0cyBpbiB0aGUgY29uc29sZSBhZnRlciBjbG9zaW5nLiIpOwogIH1jYXRjaChlKXtzZXRNc2coInNh'
+            'dmVTdGF0dXMiLCJOb3Qgc2F2ZWQ6ICIrZS5tZXNzYWdlKyIuIFJldHJ5IG9yIHJldHVybiB0byB0aGUgYmVuY2guIix0cnVlKTt9'
+            'CiAgZmluYWxseXtzYXZpbmc9ZmFsc2U7fQp9CmRvY3VtZW50LnF1ZXJ5U2VsZWN0b3JBbGwoIltkYXRhLXJlc3VsdF0iKS5mb3JF'
+            'YWNoKGI9PmIuYWRkRXZlbnRMaXN0ZW5lcigiY2xpY2siLCgpPT57aWYoIWIuZGlzYWJsZWQpcmVjb3JkUmVzdWx0KGFjdGl2ZSxi'
+            'LmRhdGFzZXQucmVzdWx0KTt9KSk7CmJ5SWQoImNhbWVyYUFic2VudCIpLm9uY2xpY2s9KCk9PntpZih3aW5kb3cuY29uZmlybSgi'
+            'Q29uZmlybSB0aGF0IHRoaXMgbGFwdG9wIHBoeXNpY2FsbHkgaGFzIG5vIGJ1aWx0LWluIGNhbWVyYS4gQSBwcml2YWN5IHNodXR0'
+            'ZXIsIGRlbmllZCBwZXJtaXNzaW9uIG9yIG1pc3NpbmcgZHJpdmVyIGRvZXMgTk9UIGNvdW50LiIpKXJlY29yZFJlc3VsdCgiY2Ft'
+            'ZXJhIiwiTm90Rml0dGVkIix0cnVlKTt9OwpieUlkKCJmaW5pc2hRYSIpLm9uY2xpY2s9YXN5bmMoKT0+ewogIGlmKHNhdmluZ3x8'
+            'ZmluaXNoZWQpcmV0dXJuOwogIHNhdmluZz10cnVlOwogIHRyeXsKICAgIGlmKGNvbm5lY3RlZClhd2FpdCByZXF1ZXN0KCIuL2Zp'
+            'bmlzaCIse30pOwogICAgZmluaXNoZWQ9dHJ1ZTtzdG9wQ2FtZXJhKCk7c3RvcEF1ZGlvKCk7CiAgICBzZXRNc2coInNhdmVTdGF0'
+            'dXMiLGNvbm5lY3RlZD8iU2F2ZWQuIENsb3NlIHRoZSB3aW5kb3cgb3IgQWx0K1RhYiB0byB0aGUgYmVuY2guIjoiQ2xvc2UgdGhl'
+            'IHdpbmRvdywgdGhlbiBjb25maXJtIGluZGl2aWR1YWwgcmVzdWx0cyBpbiB0aGUgY29uc29sZS4iKTsKICAgIGJ5SWQoImZpbmlz'
+            'aFFhIikuZGlzYWJsZWQ9dHJ1ZTt3aW5kb3cuY2xvc2UoKTsKICB9Y2F0Y2goZSl7c2V0TXNnKCJzYXZlU3RhdHVzIiwiQ291bGQg'
+            'bm90IHJldHVybiB0byBiZW5jaDogIitlLm1lc3NhZ2UrIi4gQ2xvc2UgdGhlIHdpbmRvdyBhbmQgcmV0dXJuIHRvIHRoZSBjb25z'
+            'b2xlLiIsdHJ1ZSk7fQogIGZpbmFsbHl7c2F2aW5nPWZhbHNlO30KfTsKLy8gRnVsbHNjcmVlbjogb25seSBleHBsaWNpdCBjb21w'
+            'bGV0aW9uIG9mIGVhY2ggc2VxdWVuY2UgZW5hYmxlcyB0aGUgbWFudWFsIFBhc3MgYnV0dG9uLgpjb25zdCBsY2Q9YnlJZCgibGNk'
+            'RmlsbCIpO2xldCBsY2RNb2RlPW51bGwsbGNkU3RlcD0wLGxjZERvbmU9bmV3IFNldCgpOwpjb25zdCBsY2RQYXR0ZXJucz17Ync6'
+            'WyIjZmZmIiwiIzAwMCJdLHJnYjpbIiNmMDAiLCIjMGYwIiwiIzAwZiJdfTsKZnVuY3Rpb24gbGNkRXhpdCgpe2xjZC5zdHlsZS5k'
+            'aXNwbGF5PSJub25lIjtsY2RNb2RlPW51bGw7bGNkU3RlcD0wO30KYXN5bmMgZnVuY3Rpb24gYmVnaW5MQ0QobW9kZSl7CiAgaWYo'
+            'ZG9jdW1lbnQuZnVsbHNjcmVlbkVsZW1lbnQpcmV0dXJuOwogIGlmKHR5cGVvZiBsY2QucmVxdWVzdEZ1bGxzY3JlZW4hPT0iZnVu'
+            'Y3Rpb24iKXtzZXRNc2coImxjZE1lc3NhZ2UiLCJGdWxsc2NyZWVuIHVuYXZhaWxhYmxlIGluIHRoaXMgYnJvd3Nlci4iLHRydWUp'
+            'O3JldHVybjt9CiAgbGNkTW9kZT1tb2RlO2xjZFN0ZXA9MDtsY2Quc3R5bGUuYmFja2dyb3VuZENvbG9yPWxjZFBhdHRlcm5zW21v'
+            'ZGVdWzBdO2xjZC5zdHlsZS5kaXNwbGF5PSJibG9jayI7CiAgdHJ5e2F3YWl0IGxjZC5yZXF1ZXN0RnVsbHNjcmVlbigpO31jYXRj'
+            'aChlKXtsY2RFeGl0KCk7c2V0TXNnKCJsY2RNZXNzYWdlIiwiRnVsbHNjcmVlbiBmYWlsZWQ6ICIrZS5uYW1lLHRydWUpO30KfQpm'
+            'dW5jdGlvbiBuZXh0TENEKCl7CiAgaWYoIWxjZE1vZGV8fGRvY3VtZW50LmZ1bGxzY3JlZW5FbGVtZW50IT09bGNkKXJldHVybjsK'
+            'ICBjb25zdCBtb2RlPWxjZE1vZGU7CiAgbGNkU3RlcCsrOwogIGlmKGxjZFN0ZXA8bGNkUGF0dGVybnNbbW9kZV0ubGVuZ3RoKXts'
+            'Y2Quc3R5bGUuYmFja2dyb3VuZENvbG9yPWxjZFBhdHRlcm5zW21vZGVdW2xjZFN0ZXBdO3JldHVybjt9CiAgbGNkRG9uZS5hZGQo'
+            'bW9kZSk7CiAgbGNkTW9kZT1udWxsOwogIGRvY3VtZW50LmV4aXRGdWxsc2NyZWVuKCkuY2F0Y2goKCk9PmxjZEV4aXQoKSk7CiAg'
+            'c2V0TXNnKCJsY2RNZXNzYWdlIiwiU2VxdWVuY2VzIGNvbXBsZXRlZDogIisobGNkRG9uZS5oYXMoImJ3Iik/ImJsYWNrL3doaXRl'
+            'ICI6IiIpKyhsY2REb25lLmhhcygicmdiIik/IlJHQiI6IiIpKyIuIEluc3BlY3QgZm9yIGRlZmVjdHMgYmVmb3JlIG1hcmtpbmcg'
+            'UGFzcy4iKTsKICBlbmFibGVQYXNzKCJkaXNwbGF5IixsY2REb25lLnNpemU9PT0yKTsKfQpieUlkKCJidyIpLm9uY2xpY2s9KCk9'
+            'PmJlZ2luTENEKCJidyIpO2J5SWQoInJnYiIpLm9uY2xpY2s9KCk9PmJlZ2luTENEKCJyZ2IiKTsKbGNkLmFkZEV2ZW50TGlzdGVu'
+            'ZXIoImNsaWNrIixuZXh0TENEKTsKZG9jdW1lbnQuYWRkRXZlbnRMaXN0ZW5lcigia2V5ZG93biIsZT0+e2lmKGRvY3VtZW50LmZ1'
+            'bGxzY3JlZW5FbGVtZW50PT09bGNkJiZlLmNvZGU9PT0iU3BhY2UiKXtlLnByZXZlbnREZWZhdWx0KCk7aWYoIWUucmVwZWF0KW5l'
+            'eHRMQ0QoKTt9fSk7CmRvY3VtZW50LmFkZEV2ZW50TGlzdGVuZXIoImZ1bGxzY3JlZW5jaGFuZ2UiLCgpPT57aWYoZG9jdW1lbnQu'
+            'ZnVsbHNjcmVlbkVsZW1lbnQhPT1sY2Qpe2lmKGxjZE1vZGUpc2V0TXNnKCJsY2RNZXNzYWdlIiwiU2VxdWVuY2UgZXhpdGVkIGJl'
+            'Zm9yZSBjb21wbGV0aW9uLiIpO2xjZEV4aXQoKTt9fSk7Ci8vIFRydWUgaW5kZXBlbmRlbnQgc3RlcmVvIGNoYW5uZWxzLiBObyBw'
+            'cmUtcmVjb3JkZWQgYXNzZXRzIG9yIG1lZGlhIGRvd25sb2Fkcy4KbGV0IGN0eD1udWxsLHNvdXJjZT1udWxsLGF1ZGlvUnVuPTAs'
+            'cGxheWVkPW5ldyBTZXQoKTsKZnVuY3Rpb24gc3RvcEF1ZGlvKCl7YXVkaW9SdW4rKztpZihzb3VyY2Upe3RyeXtzb3VyY2Uuc3Rv'
+            'cCgpfWNhdGNoe31zb3VyY2UuZGlzY29ubmVjdCgpO3NvdXJjZT1udWxsO319CmFzeW5jIGZ1bmN0aW9uIHBsYXlUb25lKGNoYW5u'
+            'ZWwpewogIHN0b3BBdWRpbygpO2NvbnN0IHJ1bj1hdWRpb1J1bjsKICB0cnl7CiAgICBjb25zdCBBdWRpbz13aW5kb3cuQXVkaW9D'
+            'b250ZXh0fHx3aW5kb3cud2Via2l0QXVkaW9Db250ZXh0OwogICAgaWYoIUF1ZGlvKXRocm93IG5ldyBFcnJvcigiV2ViIEF1ZGlv'
+            'IHVuYXZhaWxhYmxlIik7CiAgICBjdHg9Y3R4fHxuZXcgQXVkaW8oKTsKICAgIGlmKGN0eC5zdGF0ZT09PSJzdXNwZW5kZWQiKWF3'
+            'YWl0IGN0eC5yZXN1bWUoKTsKICAgIGlmKHJ1biE9PWF1ZGlvUnVufHxhY3RpdmUhPT0iYXVkaW8iKXJldHVybjsKICAgIGlmKGN0'
+            'eC5zdGF0ZSE9PSJydW5uaW5nIil0aHJvdyBuZXcgRXJyb3IoIkF1ZGlvIGNvbnRleHQgZGlkIG5vdCBzdGFydCIpOwogICAgY29u'
+            'c3Qgc2FtcGxlUmF0ZT1jdHguc2FtcGxlUmF0ZSxkdXJhdGlvbj0xLjAsbj1NYXRoLnJvdW5kKHNhbXBsZVJhdGUqZHVyYXRpb24p'
+            'OwogICAgY29uc3QgYnVmZmVyPWN0eC5jcmVhdGVCdWZmZXIoMixuLHNhbXBsZVJhdGUpOwogICAgY29uc3QgbGVmdD1idWZmZXIu'
+            'Z2V0Q2hhbm5lbERhdGEoMCkscmlnaHQ9YnVmZmVyLmdldENoYW5uZWxEYXRhKDEpOwogICAgZm9yKGxldCBpPTA7aTxuO2krKyl7'
+            'CiAgICAgIGNvbnN0IHQ9aS9zYW1wbGVSYXRlLGVudmVsb3BlPU1hdGgubWluKDEsdC8wLjAzNSwoZHVyYXRpb24tdCkvMC4wMzUp'
+            'OwogICAgICBjb25zdCBzYW1wbGU9MC4xNipNYXRoLm1heCgwLGVudmVsb3BlKSpNYXRoLnNpbigyKk1hdGguUEkqNTUwKnQpOwog'
+            'ICAgICBpZihjaGFubmVsIT09InJpZ2h0IilsZWZ0W2ldPXNhbXBsZTsKICAgICAgaWYoY2hhbm5lbCE9PSJsZWZ0IilyaWdodFtp'
+            'XT1zYW1wbGU7CiAgICB9CiAgICBjb25zdCBzPWN0eC5jcmVhdGVCdWZmZXJTb3VyY2UoKTtzb3VyY2U9cztzLmJ1ZmZlcj1idWZm'
+            'ZXI7cy5jb25uZWN0KGN0eC5kZXN0aW5hdGlvbik7CiAgICBzLm9uZW5kZWQ9KCk9PntpZihzb3VyY2U9PT1zKXtzb3VyY2U9bnVs'
+            'bDtzLmRpc2Nvbm5lY3QoKTtpZihydW49PT1hdWRpb1J1bil7cGxheWVkLmFkZChjaGFubmVsKTtkb2N1bWVudC5xdWVyeVNlbGVj'
+            'dG9yKCdbZGF0YS1jaGFubmVsPSInK2NoYW5uZWwrJyJdJykuZGF0YXNldC5wbGF5ZWQ9InRydWUiO2VuYWJsZVBhc3MoImF1ZGlv'
+            'IixwbGF5ZWQuc2l6ZT09PTMpO3NldE1zZygiYXVkaW9NZXNzYWdlIiwiUGxheWJhY2sgY29tcGxldGVkOiAiK2NoYW5uZWwrIi4g'
+            'Q29uZmlybSB0aGUgc291bmQgcGh5c2ljYWxseS4iKTt9fX07CiAgICBzLnN0YXJ0KCk7CiAgICBzZXRNc2coImF1ZGlvTWVzc2Fn'
+            'ZSIsIlBsYXlpbmcgIitjaGFubmVsKyIgY2hhbm5lbCIrKGNoYW5uZWw9PT0iYm90aCI/InMiOiIiKSsiLiIpOwogIH1jYXRjaChl'
+            'KXtzZXRNc2coImF1ZGlvTWVzc2FnZSIsIlBsYXliYWNrIHVuYXZhaWxhYmxlOiAiK2UubWVzc2FnZSx0cnVlKTt9Cn0KZG9jdW1l'
+            'bnQucXVlcnlTZWxlY3RvckFsbCgiW2RhdGEtY2hhbm5lbF0iKS5mb3JFYWNoKGI9PmIub25jbGljaz0oKT0+cGxheVRvbmUoYi5k'
+            'YXRhc2V0LmNoYW5uZWwpKTsKYnlJZCgiYXVkaW9TdG9wIikub25jbGljaz0oKT0+e3N0b3BBdWRpbygpO3NldE1zZygiYXVkaW9N'
+            'ZXNzYWdlIiwiUGxheWJhY2sgc3RvcHBlZC4iKTt9OwovLyBDYW1lcmE6IGV4cGxpY2l0IGNvbnNlbnQsIHByZXZpZXcgb25seSwg'
+            'bm8gY2FwdHVyZSBvciByZWNvcmRpbmc7IHN0b3AgdHJhY2tzIG9uIGV4aXQuCmxldCBjYW1TdHJlYW09bnVsbCxjYW1SdW49MCxj'
+            'YW1UaW1lcj1udWxsLGNhbWVyYU9ic2VydmVkPWZhbHNlLGNhbUZyYW1lPW51bGwsY2FtZXJhV2lkdGg9MCxjYW1lcmFIZWlnaHQ9'
+            'MDsKY29uc3QgcHJldmlldz1ieUlkKCJwcmV2aWV3Iik7CmZ1bmN0aW9uIHN0b3BDYW1lcmEobWVzc2FnZT0iQ2FtZXJhIHN0b3Bw'
+            'ZWQuIil7CiAgY2FtUnVuKys7CiAgaWYoY2FtVGltZXIpe2NsZWFyVGltZW91dChjYW1UaW1lcik7Y2FtVGltZXI9bnVsbDt9CiAg'
+            'aWYoY2FtRnJhbWUhPT1udWxsICYmIHR5cGVvZiBwcmV2aWV3LmNhbmNlbFZpZGVvRnJhbWVDYWxsYmFjaz09PSJmdW5jdGlvbiIp'
+            'e3ByZXZpZXcuY2FuY2VsVmlkZW9GcmFtZUNhbGxiYWNrKGNhbUZyYW1lKTtjYW1GcmFtZT1udWxsO30KICBpZihjYW1TdHJlYW0p'
+            'e2NhbVN0cmVhbS5nZXRUcmFja3MoKS5mb3JFYWNoKHQ9PnQuc3RvcCgpKTtjYW1TdHJlYW09bnVsbDt9CiAgcHJldmlldy5wYXVz'
+            'ZSgpO3ByZXZpZXcuc3JjT2JqZWN0PW51bGw7cHJldmlldy5kYXRhc2V0LmxpdmU9ImZhbHNlIjsKICBieUlkKCJjYW1lcmFPbiIp'
+            'LmRpc2FibGVkPWZhbHNlO2J5SWQoImNhbWVyYU9mZiIpLmRpc2FibGVkPXRydWU7CiAgc2V0TXNnKCJjYW1lcmFNZXNzYWdlIixt'
+            'ZXNzYWdlKTsKfQphc3luYyBmdW5jdGlvbiBzdGFydENhbWVyYSgpewogIHN0b3BDYW1lcmEoIlJlcXVlc3RpbmcgY2FtZXJhIGFj'
+            'Y2Vzcy4uLiIpO2NhbWVyYU9ic2VydmVkPWZhbHNlO2NhbWVyYVdpZHRoPTA7Y2FtZXJhSGVpZ2h0PTA7ZW5hYmxlUGFzcygiY2Ft'
+            'ZXJhIixmYWxzZSk7Y29uc3QgcnVuPWNhbVJ1bjsKICBieUlkKCJjYW1lcmFPbiIpLmRpc2FibGVkPXRydWU7YnlJZCgiY2FtZXJh'
+            'T2ZmIikuZGlzYWJsZWQ9ZmFsc2U7CiAgdHJ5ewogICAgaWYoIXdpbmRvdy5pc1NlY3VyZUNvbnRleHQpdGhyb3cgbmV3IEVycm9y'
+            'KCJUaGlzIHBhZ2UgaXMgbm90IGEgc2VjdXJlIGNvbnRleHQuIik7CiAgICBpZighbmF2aWdhdG9yLm1lZGlhRGV2aWNlcz8uZ2V0'
+            'VXNlck1lZGlhKXRocm93IG5ldyBFcnJvcigiQ2FtZXJhIEFQSSBpcyBub3QgYXZhaWxhYmxlIGluIHRoaXMgd2luZG93LiIpOwog'
+            'ICAgY29uc3Qgc3RyZWFtPWF3YWl0IG5hdmlnYXRvci5tZWRpYURldmljZXMuZ2V0VXNlck1lZGlhKHthdWRpbzpmYWxzZSx2aWRl'
+            'bzp0cnVlfSk7CiAgICBpZihydW4hPT1jYW1SdW58fGFjdGl2ZSE9PSJjYW1lcmEiKXtzdHJlYW0uZ2V0VHJhY2tzKCkuZm9yRWFj'
+            'aCh0PT50LnN0b3AoKSk7cmV0dXJuO30KICAgIGNhbVN0cmVhbT1zdHJlYW07CiAgICBjb25zdCB2aWRlb1RyYWNrPXN0cmVhbS5n'
+            'ZXRWaWRlb1RyYWNrcygpWzBdOwogICAgaWYoIXZpZGVvVHJhY2spdGhyb3cgbmV3IEVycm9yKCJObyB2aWRlbyB0cmFjayIpOwog'
+            'ICAgdmlkZW9UcmFjay5hZGRFdmVudExpc3RlbmVyKCJlbmRlZCIsKCk9PntpZihydW49PT1jYW1SdW4pe3N0b3BDYW1lcmEoIkNh'
+            'bWVyYSBkaXNjb25uZWN0ZWQgb3Igc3RvcHBlZCBieSBXaW5kb3dzLiIpO2J5SWQoImNhbWVyYU1lc3NhZ2UiKS5jbGFzc0xpc3Qu'
+            'YWRkKCJlcnJvciIpO319KTsKICAgIGNvbnN0IG9ic2VydmVkPSgpPT57CiAgICAgIGlmKHJ1biE9PWNhbVJ1bnx8IXByZXZpZXcu'
+            'dmlkZW9XaWR0aHx8IXByZXZpZXcudmlkZW9IZWlnaHQpcmV0dXJuOwogICAgICBpZihjYW1UaW1lcil7Y2xlYXJUaW1lb3V0KGNh'
+            'bVRpbWVyKTtjYW1UaW1lcj1udWxsO30KICAgICAgY2FtRnJhbWU9bnVsbDtjYW1lcmFPYnNlcnZlZD10cnVlO2NhbWVyYVdpZHRo'
+            'PXByZXZpZXcudmlkZW9XaWR0aDtjYW1lcmFIZWlnaHQ9cHJldmlldy52aWRlb0hlaWdodDtwcmV2aWV3LmRhdGFzZXQubGl2ZT0i'
+            'dHJ1ZSI7CiAgICAgIGVuYWJsZVBhc3MoImNhbWVyYSIsdHJ1ZSk7c2V0TXNnKCJjYW1lcmFNZXNzYWdlIiwiVmlkZW8gcmVjZWl2'
+            'ZWQ6ICIrcHJldmlldy52aWRlb1dpZHRoKyIgeCAiK3ByZXZpZXcudmlkZW9IZWlnaHQrIi4gVmVyaWZ5IHRoZSBwaWN0dXJlIHlv'
+            'dXJzZWxmLiIpOwogICAgfTsKICAgIHByZXZpZXcuc3JjT2JqZWN0PXN0cmVhbTsKICAgIGlmKHR5cGVvZiBwcmV2aWV3LnJlcXVl'
+            'c3RWaWRlb0ZyYW1lQ2FsbGJhY2s9PT0iZnVuY3Rpb24iKWNhbUZyYW1lPXByZXZpZXcucmVxdWVzdFZpZGVvRnJhbWVDYWxsYmFj'
+            'ayhvYnNlcnZlZCk7CiAgICBlbHNlIHByZXZpZXcuYWRkRXZlbnRMaXN0ZW5lcigibG9hZGVkZGF0YSIsb2JzZXJ2ZWQse29uY2U6'
+            'dHJ1ZX0pOwogICAgLy8gU3RhcnQgdGhlIG5vLWZyYW1lIGRlYWRsaW5lIGJlZm9yZSBwbGF5KCksIHdoaWNoIG1heSBpdHNlbGYg'
+            'd2FpdCBmb3IgZnJhbWVzLgogICAgaWYocHJldmlldy5kYXRhc2V0LmxpdmUhPT0idHJ1ZSIpY2FtVGltZXI9c2V0VGltZW91dCgo'
+            'KT0+e2lmKHJ1bj09PWNhbVJ1biYmIWNhbWVyYU9ic2VydmVkKXtzdG9wQ2FtZXJhKCJDYW1lcmEgb3BlbmVkIGJ1dCBubyB2aWRl'
+            'byBmcmFtZSB3YXMgb2JzZXJ2ZWQuIik7YnlJZCgiY2FtZXJhTWVzc2FnZSIpLmNsYXNzTGlzdC5hZGQoImVycm9yIik7fX0sMTAw'
+            'MDApOwogICAgYXdhaXQgcHJldmlldy5wbGF5KCk7CiAgICBpZihydW4hPT1jYW1SdW4pcmV0dXJuOwogIH1jYXRjaChlKXtpZihy'
+            'dW49PT1jYW1SdW4pe3N0b3BDYW1lcmEoKTtzZXRNc2coImNhbWVyYU1lc3NhZ2UiLCJDYW1lcmEgdW5hdmFpbGFibGU6ICIrKGUu'
+            'bmFtZXx8IkVycm9yIikrIiAtICIrZS5tZXNzYWdlKyIuIENoZWNrIHNodXR0ZXIsIHBlcm1pc3Npb25zIGFuZCBkcml2ZXJzLiIs'
+            'dHJ1ZSk7fX0KfQpieUlkKCJjYW1lcmFPbiIpLm9uY2xpY2s9c3RhcnRDYW1lcmE7CmJ5SWQoImNhbWVyYU9mZiIpLm9uY2xpY2s9'
+            'KCk9PnN0b3BDYW1lcmEoKTsKYnlJZCgiY2FtZXJhT2ZmIikuZGlzYWJsZWQ9dHJ1ZTsKLy8gT25seSBmb2N1c2VkIHRlc3QgYXJl'
+            'YSByZWNlaXZlcyBrZXkgZXZlbnRzOyByZWNvcmQgdW5pcXVlIGtleSBsYWJlbHMgaW4gbWVtb3J5LCBuZXZlciB0ZXh0IGhpc3Rv'
+            'cnkuCmNvbnN0IHJvd3M9WwpbWyJFc2NhcGUiLCJFc2MiXSwuLi5BcnJheS5mcm9tKHtsZW5ndGg6MTJ9LChfLGkpPT5bIkYiKyhp'
+            'KzEpLCJGIisoaSsxKV0pXSwKW1siQmFja3F1b3RlIiwifiJdLC4uLkFycmF5LmZyb20oe2xlbmd0aDoxMH0sKF8saSk9PlsiRGln'
+            'aXQiKygoaSsxKSUxMCksU3RyaW5nKChpKzEpJTEwKV0pLFsiTWludXMiLCItIl0sWyJFcXVhbCIsIj0iXSxbIkJhY2tzcGFjZSIs'
+            'IkJhY2siLCJ3aWRlIl1dLApbWyJUYWIiLCJUYWIiLCJ3aWRlIl0sLi4uIlFXRVJUWVVJT1AiLnNwbGl0KCIiKS5tYXAoeD0+WyJL'
+            'ZXkiK3gseF0pLFsiQnJhY2tldExlZnQiLCJbIl0sWyJCcmFja2V0UmlnaHQiLCJdIl0sWyJCYWNrc2xhc2giLCJcXCJdXSwKW1si'
+            'Q2Fwc0xvY2siLCJDYXBzIiwid2lkZSJdLC4uLiJBU0RGR0hKS0wiLnNwbGl0KCIiKS5tYXAoeD0+WyJLZXkiK3gseF0pLFsiU2Vt'
+            'aWNvbG9uIiwiOyJdLFsiUXVvdGUiLCInIl0sWyJFbnRlciIsIkVudGVyIiwid2lkZSJdXSwKW1siU2hpZnRMZWZ0IiwiTCBTaGlm'
+            'dCIsIndpZGUiXSwuLi4iWlhDVkJOTSIuc3BsaXQoIiIpLm1hcCh4PT5bIktleSIreCx4XSksWyJDb21tYSIsIiwiXSxbIlBlcmlv'
+            'ZCIsIi4iXSxbIlNsYXNoIiwiLyJdLFsiU2hpZnRSaWdodCIsIlIgU2hpZnQiLCJ3aWRlIl1dLApbWyJDb250cm9sTGVmdCIsIkwg'
+            'Q3RybCIsIndpZGUiXSxbIk1ldGFMZWZ0IiwiV2luIl0sWyJBbHRMZWZ0IiwiTCBBbHQiXSxbIlNwYWNlIiwiU3BhY2UiLCJzcGFj'
+            'ZSJdLFsiQWx0UmlnaHQiLCJSIEFsdCJdLFsiTWV0YVJpZ2h0IiwiV2luIl0sWyJDb250cm9sUmlnaHQiLCJSIEN0cmwiXSxbIkFy'
+            'cm93TGVmdCIsIkxlZnQiXSxbIkFycm93VXAiLCJVcCJdLFsiQXJyb3dEb3duIiwiRG93biJdLFsiQXJyb3dSaWdodCIsIlJpZ2h0'
+            'Il1dCl07CmNvbnN0IGtleU5vZGVzPW5ldyBNYXAoKSxzZWVuPW5ldyBTZXQoKSxkb3duPW5ldyBTZXQoKSxjbGlja3M9bmV3IFNl'
+            'dCgpO2xldCBtb3ZlZD1mYWxzZSxzY3JvbGxlZD1mYWxzZSxjaG9yZE9ic2VydmVkPWZhbHNlOwpmb3IoY29uc3Qgcm93IG9mIHJv'
+            'd3Mpe2NvbnN0IGRpdj1kb2N1bWVudC5jcmVhdGVFbGVtZW50KCJkaXYiKTtkaXYuY2xhc3NOYW1lPSJrZXlyb3ciO2Zvcihjb25z'
+            'dCBbaWQsbGFiZWwsd2lkZV0gb2Ygcm93KXtjb25zdCBrPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoImRpdiIpO2suY2xhc3NOYW1l'
+            'PSJrZXkiKyh3aWRlPyIgIit3aWRlOiIiKTtrLnRleHRDb250ZW50PWxhYmVsO2Rpdi5hcHBlbmQoayk7a2V5Tm9kZXMuc2V0KGlk'
+            'LGspO31ieUlkKCJrZXlzIikuYXBwZW5kKGRpdik7fQovLyBQaHlzaWNhbCBLZXlib2FyZEV2ZW50LmNvZGUgZGlzdGluZ3Vpc2hl'
+            'cyBrZXlwYWQga2V5cyB3aXRoIE51bSBMb2NrIG9uIG9yIG9mZi4KY29uc3QgbnVtcGFkS2V5cz1bCiAgWyJOdW1Mb2NrIiwiTnVt'
+            'IiwxLDEsMSwxXSxbIk51bXBhZERpdmlkZSIsIi8iLDIsMSwxLDFdLFsiTnVtcGFkTXVsdGlwbHkiLCIqIiwzLDEsMSwxXSxbIk51'
+            'bXBhZFN1YnRyYWN0IiwiLSIsNCwxLDEsMV0sCiAgWyJOdW1wYWQ3IiwiNyIsMSwyLDEsMV0sWyJOdW1wYWQ4IiwiOCIsMiwyLDEs'
+            'MV0sWyJOdW1wYWQ5IiwiOSIsMywyLDEsMV0sWyJOdW1wYWRBZGQiLCIrIiw0LDIsMSwyXSwKICBbIk51bXBhZDQiLCI0IiwxLDMs'
+            'MSwxXSxbIk51bXBhZDUiLCI1IiwyLDMsMSwxXSxbIk51bXBhZDYiLCI2IiwzLDMsMSwxXSwKICBbIk51bXBhZDEiLCIxIiwxLDQs'
+            'MSwxXSxbIk51bXBhZDIiLCIyIiwyLDQsMSwxXSxbIk51bXBhZDMiLCIzIiwzLDQsMSwxXSxbIk51bXBhZEVudGVyIiwiRW50ZXIi'
+            'LDQsNCwxLDJdLAogIFsiTnVtcGFkMCIsIjAiLDEsNSwyLDFdLFsiTnVtcGFkRGVjaW1hbCIsIi4iLDMsNSwxLDFdCl07CmZvcihj'
+            'b25zdCBbaWQsbGFiZWwsY29sLHJvdyx3aWR0aCxoZWlnaHRdIG9mIG51bXBhZEtleXMpewogIGNvbnN0IGs9ZG9jdW1lbnQuY3Jl'
+            'YXRlRWxlbWVudCgiZGl2Iik7ay5jbGFzc05hbWU9ImtleSI7ay50ZXh0Q29udGVudD1sYWJlbDsKICBrLnN0eWxlLmdyaWRDb2x1'
+            'bW49Y29sKyIgLyBzcGFuICIrd2lkdGg7ay5zdHlsZS5ncmlkUm93PXJvdysiIC8gc3BhbiAiK2hlaWdodDsKICBieUlkKCJrZXlO'
+            'dW1wYWQiKS5hcHBlbmQoayk7a2V5Tm9kZXMuc2V0KGlkLGspOwp9CmNvbnN0IG5vcm1hbGl6ZUtleT1jb2RlPT5jb2RlPT09Ik51'
+            'bXBhZENvbW1hIj8iTnVtcGFkRGVjaW1hbCI6Y29kZTsKZnVuY3Rpb24gdXBkYXRlSW5wdXQoKXtmb3IoY29uc3QgW2lkLGtdIG9m'
+            'IGtleU5vZGVzKXtrLmNsYXNzTGlzdC50b2dnbGUoInNlZW4iLHNlZW4uaGFzKGlkKSk7ay5jbGFzc0xpc3QudG9nZ2xlKCJkb3du'
+            'Iixkb3duLmhhcyhpZCkpO30KICBmb3IoY29uc3QgW2J1dHRvbixpZF0gb2YgW1swLCJjbGlja0xlZnQiXSxbMSwiY2xpY2tNaWRk'
+            'bGUiXSxbMiwiY2xpY2tSaWdodCJdXSlieUlkKGlkKS5jbGFzc0xpc3QudG9nZ2xlKCJzZWVuIixjbGlja3MuaGFzKGJ1dHRvbikp'
+            'OwogIGJ5SWQoIm1vdmVtZW50UmVzdWx0IikuY2xhc3NMaXN0LnRvZ2dsZSgic2VlbiIsbW92ZWQpOwogIGJ5SWQoInNjcm9sbFJl'
+            'c3VsdCIpLmNsYXNzTGlzdC50b2dnbGUoInNlZW4iLHNjcm9sbGVkKTsKICBieUlkKCJjaG9yZFJlc3VsdCIpLmNsYXNzTGlzdC50'
+            'b2dnbGUoInNlZW4iLGNob3JkT2JzZXJ2ZWQpOwogIHNldE1zZygiaW5wdXRNZXNzYWdlIiwiS2V5czogIitzZWVuLnNpemUrIiB8'
+            'IG1vdmVtZW50OiAiKyhtb3ZlZD8ieWVzIjoibm90IHlldCIpKyIgfCBsZWZ0IGNsaWNrOiAiKyhjbGlja3MuaGFzKDApPyJ5ZXMi'
+            'OiJub3QgeWV0IikrIiB8IG1pZGRsZSBjbGljazogIisoY2xpY2tzLmhhcygxKT8ieWVzIjoib3B0aW9uYWwiKSsiIHwgcmlnaHQg'
+            'Y2xpY2s6ICIrKGNsaWNrcy5oYXMoMik/InllcyI6Im5vdCB5ZXQiKSsiIHwgc2Nyb2xsOiAiKyhzY3JvbGxlZD8ieWVzIjoibm90'
+            'IHlldCIpKyIgfCBMK1I6ICIrKGNob3JkT2JzZXJ2ZWQ/InllcyI6Im9wdGlvbmFsIikpOwogIGVuYWJsZVBhc3MoImlucHV0Iixt'
+            'b3ZlZCYmY2xpY2tzLmhhcygwKSYmY2xpY2tzLmhhcygyKSYmc2Nyb2xsZWQpOwp9CmZ1bmN0aW9uIGNsZWFyRG93bigpe2Rvd24u'
+            'Y2xlYXIoKTt1cGRhdGVJbnB1dCgpO30KY29uc3QgYXJlYT1ieUlkKCJrZXlhcmVhIik7CmFyZWEuYWRkRXZlbnRMaXN0ZW5lcigi'
+            'a2V5ZG93biIsZT0+e2lmKGFjdGl2ZSE9PSJpbnB1dCIpcmV0dXJuO2UucHJldmVudERlZmF1bHQoKTtpZihlLmNvZGUpe2NvbnN0'
+            'IGNvZGU9bm9ybWFsaXplS2V5KGUuY29kZSk7c2Vlbi5hZGQoY29kZSk7ZG93bi5hZGQoY29kZSk7dXBkYXRlSW5wdXQoKTt9fSk7'
+            'CmFyZWEuYWRkRXZlbnRMaXN0ZW5lcigia2V5dXAiLGU9PntlLnByZXZlbnREZWZhdWx0KCk7ZG93bi5kZWxldGUobm9ybWFsaXpl'
+            'S2V5KGUuY29kZSkpO3VwZGF0ZUlucHV0KCk7fSk7CmFyZWEuYWRkRXZlbnRMaXN0ZW5lcigiYmx1ciIsY2xlYXJEb3duKTsKZnVu'
+            'Y3Rpb24gb2JzZXJ2ZUJ1dHRvbihlKXsKICBjb25zdCBtYXNrPU51bWJlcihlLmJ1dHRvbnMpfHwwOwogIGlmKFswLDEsMl0uaW5j'
+            'bHVkZXMoZS5idXR0b24pKWNsaWNrcy5hZGQoZS5idXR0b24pOwogIGlmKG1hc2smMSljbGlja3MuYWRkKDApOwogIGlmKG1hc2sm'
+            'MiljbGlja3MuYWRkKDIpOwogIGlmKG1hc2smNCljbGlja3MuYWRkKDEpOwogIC8vIEEgY29uY3VycmVudCBsZWZ0L3JpZ2h0IHBy'
+            'ZXNzIGlzIE5PVCBhbiBPUyBtaWRkbGUtY2xpY2sgZXZlbnQuCiAgaWYoKG1hc2smMyk9PT0zKWNob3JkT2JzZXJ2ZWQ9dHJ1ZTsK'
+            'ICB1cGRhdGVJbnB1dCgpOwogIGlmKGUuYnV0dG9uPT09MSl7ZS5wcmV2ZW50RGVmYXVsdCgpO2FyZWEuZm9jdXMoKTt9Cn0KLy8g'
+            'cG9pbnRlcmRvd24gb25seSBmaXJlcyBvbiB0aGUgdHJhbnNpdGlvbiB0byB0aGUgZmlyc3QgcHJlc3NlZCBtb3VzZSBidXR0b24u'
+            'Ci8vIG1vdXNlZG93biBjb3ZlcnMgbGF0ZXIgc2ltdWx0YW5lb3VzIGJ1dHRvbnM7IGF1eGNsaWNrIGNvdmVycyByZWxlYXNlLgpi'
+            'eUlkKCJtb3VzZXBhZCIpLmFkZEV2ZW50TGlzdGVuZXIoInBvaW50ZXJkb3duIixvYnNlcnZlQnV0dG9uKTsKYnlJZCgibW91c2Vw'
+            'YWQiKS5hZGRFdmVudExpc3RlbmVyKCJtb3VzZWRvd24iLG9ic2VydmVCdXR0b24pOwpieUlkKCJtb3VzZXBhZCIpLmFkZEV2ZW50'
+            'TGlzdGVuZXIoImF1eGNsaWNrIixlPT57aWYoZS5idXR0b249PT0xKW9ic2VydmVCdXR0b24oZSk7fSk7CmJ5SWQoIm1vdXNlcGFk'
+            'IikuYWRkRXZlbnRMaXN0ZW5lcigid2hlZWwiLGU9PnsKICAvLyBJZ25vcmUgQ3RybCt3aGVlbCAvIHRyYWNrcGFkIHBpbmNoIHpv'
+            'b20sIG5vdCBhIG5vcm1hbCBzY3JvbGwgdGVzdC4KICBpZighZS5jdHJsS2V5JiYoZS5kZWx0YVghPT0wfHxlLmRlbHRhWSE9PTAp'
+            'KXtzY3JvbGxlZD10cnVlO2UucHJldmVudERlZmF1bHQoKTt1cGRhdGVJbnB1dCgpO30KfSx7cGFzc2l2ZTpmYWxzZX0pOwphcmVh'
+            'LmFkZEV2ZW50TGlzdGVuZXIoImNvbnRleHRtZW51IixlPT5lLnByZXZlbnREZWZhdWx0KCkpOwpieUlkKCJtb3VzZXBhZCIpLmFk'
+            'ZEV2ZW50TGlzdGVuZXIoImNvbnRleHRtZW51IixlPT57aWYoZS5idXR0b249PT0yKXtjbGlja3MuYWRkKDIpO3VwZGF0ZUlucHV0'
+            'KCk7fX0pOwpsZXQgc2hvd051bXBhZD1mYWxzZTsKYnlJZCgidG9nZ2xlTnVtcGFkIikub25jbGljaz0oKT0+ewogIHNob3dOdW1w'
+            'YWQ9IXNob3dOdW1wYWQ7CiAgYnlJZCgia2V5TnVtcGFkIikuaGlkZGVuPSFzaG93TnVtcGFkOwogIGJ5SWQoImtleUxheW91dCIp'
+            'LmNsYXNzTGlzdC50b2dnbGUoIndpdGhOdW1wYWQiLHNob3dOdW1wYWQpOwogIGJ5SWQoInRvZ2dsZU51bXBhZCIpLnRleHRDb250'
+            'ZW50PXNob3dOdW1wYWQ/IkhpZGUgbnVtcGFkIjoiU2hvdyBudW1wYWQiOwogIGJ5SWQoInRvZ2dsZU51bXBhZCIpLnNldEF0dHJp'
+            'YnV0ZSgiYXJpYS1wcmVzc2VkIixTdHJpbmcoc2hvd051bXBhZCkpOwogIGFyZWEuZm9jdXMoKTsKfTsKYnlJZCgibW91c2VwYWQi'
+            'KS5hZGRFdmVudExpc3RlbmVyKCJwb2ludGVybW92ZSIsKCk9PntpZighbW92ZWQpe21vdmVkPXRydWU7dXBkYXRlSW5wdXQoKTt9'
+            'fSk7CmJ5SWQoInJlc2V0S2V5cyIpLm9uY2xpY2s9KCk9PntzZWVuLmNsZWFyKCk7ZG93bi5jbGVhcigpO2NsaWNrcy5jbGVhcigp'
+            'O21vdmVkPWZhbHNlO3Njcm9sbGVkPWZhbHNlO2Nob3JkT2JzZXJ2ZWQ9ZmFsc2U7dXBkYXRlSW5wdXQoKTthcmVhLmZvY3VzKCk7'
+            'fTsKd2luZG93LmFkZEV2ZW50TGlzdGVuZXIoImJsdXIiLCgpPT57aWYoYWN0aXZlPT09ImlucHV0IiljbGVhckRvd24oKX0pOwp3'
+            'aW5kb3cuYWRkRXZlbnRMaXN0ZW5lcigicGFnZWhpZGUiLCgpPT57c3RvcENhbWVyYSgpO3N0b3BBdWRpbygpO2lmKGN0eCljdHgu'
+            'Y2xvc2UoKS5jYXRjaCgoKT0+e30pO30pOwovLyBSZWNvdmVyIGN1cnJlbnQgc2Vzc2lvbiByZXN1bHRzIHdoZW4gcmVvcGVuaW5n'
+            'LiBObyByYXcga2V5cyBvciBtZWRpYSBsZWF2ZSB0aGUgcGFnZS4KaWYoY29ubmVjdGVkKXsKICByZXF1ZXN0KCIuL3N0YXRlIiku'
+            'dGhlbihkYXRhPT57CiAgICBmb3IoY29uc3QgdGVzdCBvZiBwYW5lbHMpaWYoWyJOb3RUZXN0ZWQiLCJQYXNzIiwiRmFpbCIsIk5v'
+            'dEZpdHRlZCJdLmluY2x1ZGVzKGRhdGFbdGVzdF0pKXNldE91dGNvbWUodGVzdCxkYXRhW3Rlc3RdKTsKICAgIHNldE1zZygic2F2'
+            'ZVN0YXR1cyIsIkNvbm5lY3RlZCB0byBiZW5jaC4gRWFjaCBjb25maXJtZWQgcmVzdWx0IGlzIHJlY29yZGVkLiIpOwogIH0pLmNh'
+            'dGNoKGU9PnNldE1zZygic2F2ZVN0YXR1cyIsIkJlbmNoIGNvbm5lY3Rpb24gdW5hdmFpbGFibGU6ICIrZS5tZXNzYWdlLHRydWUp'
+            'KTsKfWVsc2Ugc2V0TXNnKCJzYXZlU3RhdHVzIiwiT2ZmbGluZSBmYWxsYmFjay4gQ29uZmlybSBpbmRpdmlkdWFsIHJlc3VsdHMg'
+            'aW4gdGhlIGNvbnNvbGUgYWZ0ZXIgY2xvc2luZy4iKTsKPC9zY3JpcHQ+CjwvYm9keT4KPC9odG1sPgo='
+        ) -join ''
+        $pageBytes=[Convert]::FromBase64String($pageData)
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try {$hash=([BitConverter]::ToString($sha.ComputeHash($pageBytes))).Replace('-','').ToLowerInvariant()}
+        finally {$sha.Dispose()}
+        if ($pageBytes.Length -ne 26834 -or $hash -ne '7345c0857aa977744e5315c18d70b9add3c085082e5eed37746b5240fb2da6ba') {throw 'Laptop UI payload truncated or modified.'}
+        return ,$pageBytes
+    }
     function Get-ItadRecommendedAction($Checks) {
         # Recommendations never change the bench verdict. Resolve security issues before repair.
         $a=$Checks.Autopilot
@@ -137,6 +761,10 @@
         }
         if ($Checks.Privilege -in 'Limited','Unknown') {return New-ItadRecommendation 'ElevatedRetest' 'U' 'Diagnostic-only session: use an authorized elevated PowerShell in OOBE and rerun before release.'}
         if ($Checks.ImageConcern) {return New-ItadRecommendation 'ImageReview' 'U' 'Keep on HOLD. [U] Save ZIP; review Windows image integrity with your lead, repair and retest.' 'Escalate'}
+        if ($Checks.AutoPass -and $Checks.Laptop.State -in 'RECHECK','HOLD') {
+            if ($Checks.Laptop.State -eq 'HOLD') {return New-ItadRecommendation 'LaptopHardwareFailure' 'H' '[H] Review the failed laptop hardware test; repair and retest before release.'}
+            return New-ItadRecommendation 'LaptopHardwarePending' 'H' '[H] Complete LCD, built-in speakers and webcam tests. Input is optional after Aiken.'
+        }
         if ($Checks.Pass) {
             if ($Checks.Servicing.State -eq 'RESTART') {return New-ItadRecommendation 'PassServicing' 'B' 'QA passed. Windows requests a restart; [B] restart and retest if needed.' 'Advisory'}
             return New-ItadRecommendation 'Pass' 'S' 'Compare CPU, storage and radios with sale label; [S] shut down when matched.' 'Pass'
@@ -156,7 +784,12 @@
             return New-ItadRecommendation 'RestartAfterClock' 'B' 'Clock now verified. [B] Restart connected and rerun for fresh Autopilot evidence.'
         }
         if (@($Checks.Skipped | Where-Object {$_}).Count) {return New-ItadRecommendation 'RecheckSkipped' 'R' '[R] Rerun the checks without skipping. Do not release until checks resolve.'}
-        if ($Checks.Firmware.State -ne 'OK') {return New-ItadRecommendation 'ReviewFirmware' 'F' '[F] View firmware details; verify BIOS passwords and Absolute state with your lead, then retest.'}
+        if ($Checks.Firmware.State -ne 'OK') {
+            if ('Absolute activation status' -in @($Checks.Firmware.Manual)) {
+                return New-ItadRecommendation 'ReviewFirmware' 'F' '[F] View firmware evidence; in HP F10 > Security, verify Absolute Activation Status with your lead. A Set Once value alone does not verify activation.'
+            }
+            return New-ItadRecommendation 'ReviewFirmware' 'F' '[F] View firmware details; verify BIOS passwords and Absolute state with your lead, then retest.'
+        }
         if ($tpmHard) {return New-ItadRecommendation 'ReviewTpm' 'F' '[F] Inspect TPM readiness and BIOS with your lead; do not clear the TPM.'}
         if ($tpm.State -eq 'RECHECK') {return New-ItadRecommendation 'RecheckTpm' 'R' 'Allow TPM initialization to finish, then [R] recheck. Inspect firmware if still unresolved.'}
         if ($Checks.Services.State -eq 'RECHECK') {return New-ItadRecommendation 'Services' 'T' '[T] Troubleshoot > Services. Review Windows service failures, then [R] recheck.'}
@@ -183,15 +816,17 @@
     }
     function Get-ItadCurrentRecommendation($DecisionAp,$DecisionPass,$WifiResult=$w,$BluetoothResult=$b) {
         Get-ItadRecommendedAction @{
-            Pass=$DecisionPass;Autopilot=$DecisionAp;Inventory=$inventory;License=$license
+            Pass=$DecisionPass;AutoPass=$benchAutoPass;Laptop=(Get-ItadLaptopRow $shape.Portable $qaSession.Laptop);Autopilot=$DecisionAp;Inventory=$inventory;License=$license
             Wifi=$WifiResult;Bluetooth=$BluetoothResult;Management=$management;Firmware=$firmware;Tpm=$tpmCheck
             Services=$platformCheck;Servicing=$servicing;Clock=$qaSession.Clock;DriverRestart=$benchDriverRestart
             Skipped=$qaSession.SkippedChecks;ImageConcern=$qaSession.ImageConcern;Privilege=$qaSession.Privilege
         }
     }
     function Show-ItadBench([switch]$Full) {
-        Show-ItadSection 'ITAD  /  BENCH QA    r86'
+        Show-ItadSection 'ITAD  /  BENCH QA    r89'
         $reasons=@()
+        $laptopRow=Get-ItadLaptopRow $shape.Portable $qaSession.Laptop
+        if ($laptopRow.State -in 'HOLD','RECHECK') {$reasons+='Laptop hardware'}
         if ($qaSession.Privilege -in 'Limited','Unknown') {$reasons+='Diagnostic-only access'}
         if (@($qaSession.SkippedChecks).Count) {$reasons+='Skipped checks'}
         if ($platformCheck.State -eq 'RECHECK' -or $qaSession.ImageConcern) {$reasons+='Windows health'}
@@ -236,6 +871,7 @@
         Show-Row 'Wi-Fi' $w -Full:$Full
         if ($Full -and $w.Evidence) {Show-ItadText ($w.Evidence | ConvertTo-Json -Depth 5 -Compress)}
         Show-Row 'Bluetooth' $b -Full:$Full
+        if ($shape.Portable) {Show-Row 'Laptop QA' $laptopRow -Full:$Full}
         if ($Full -or $drivers.State -ne 'OK') {Show-Row 'Devices' $drivers -Full}
         if ($Full -or $servicing.State -ne 'OK') {Show-Row 'Servicing' $servicing -Full}
         if ($servicing.State -eq 'RESTART') {
@@ -887,16 +1523,97 @@ SLClose(context);
         }
         [pscustomobject]@{State=$state;Detail=$detail;Evidence=$info}
     }
+    function Convert-ItadFirmwareLabel($Value,[int]$Limit=160) {
+        $s=([string]$Value).Trim()
+        if (-not $s) {return ''}
+        # OEM labels/menu paths only; suppress obvious identifiers or opaque tokens.
+        if ($s.Length -gt $Limit -or $s -match '@|https?://|[0-9a-f]{16,}|\b[0-9a-f]{8}-[0-9a-f]{4}-|\b(?:\d{1,3}\.){3}\d{1,3}\b|[\r\n\x00-\x1f]') {return '[redacted]'}
+        if ($s -notmatch '^[\p{L}\p{N} _./\\():,+&%*\-\u00AE\u2122]+$') {return '[redacted]'}
+        return $s
+    }
+    function Convert-ItadFirmwareFlag($Value,[bool]$Enumerated=$false) {
+        $s=([string]$Value).Trim().TrimStart('*').Trim()
+        if (-not $s) {return ''}
+        if ($s -match '^(?:[+-]?\d{1,9}(?:\.\d{1,5}){0,4}|0x[0-9a-f]{1,8}|True|False|Yes|No|On|Off|Enable[d]?|Disable[d]?|Activate[d]?|Deactivate[d]?|Active|Inactive|Not Activated|Permanently Disabled|Locked|Unlocked|Set|Not Set|Installed|Not Installed|Present|Not Present|Available|Unavailable|Supported|Not Supported|Not Configured|Configured|Provisioned|Unprovisioned|Not Provisioned|Automatic|Manual|Auto|Default|Clear|None|Unknown|Normal|Legacy|UEFI|Always|Never)$') {return $s}
+        if ($Enumerated) {return (Convert-ItadFirmwareLabel $s 80)}
+        return '[redacted]'
+    }
+    function Convert-ItadFirmwareRow($Namespace,$Class,$Row) {
+        # Never serialize raw CIM rows. The inventory is separate from the verdict.
+        $actual=if ($Row.CimClass.CimClassName) {[string]$Row.CimClass.CimClassName} else {[string]$Class}
+        $name=if ($Row.AttributeName) {[string]$Row.AttributeName} elseif ($Row.NameId) {[string]$Row.NameId} else {[string]$Row.Name}
+        $current=Get-BiosRowValue $Row
+        if ($Row.CurrentSetting) {
+            $pair=([string]$Row.CurrentSetting) -split ',',2
+            $name=$pair[0]
+            $current=if ($pair.Count -eq 2) {([string]$pair[1] -split ';',2)[0]} else {''}
+        }
+        $name=(Convert-ItadFirmwareLabel $name)
+        $path=Convert-ItadFirmwareLabel $Row.Path 240
+        $kind='Flag';$options=@();$rawCodes=@()
+        $password=$null;$bits=$null;$currentCode=$null
+        # Presence flags only, not the password/key material or any raw properties.
+        if ($Class -match 'Password') {
+            $kind='PasswordState'
+            if ($null -ne $Row.IsPasswordSet) {$password=Convert-BiosPassword $Row.IsPasswordSet}
+            elseif ($null -ne $Row.IsSet) {$password=Convert-BiosPassword $Row.IsSet}
+            if ([string]$Row.PasswordState -match '^\d{1,10}$') {$bits=[long]$Row.PasswordState}
+            $current=$null
+        } elseif (-not $name -or $name -eq '[redacted]' -or $name -match '(?i)password|passphrase|credential|certificate|\bpin\b|secret|token|payload|serial|asset|ownership|owner|user(name)?|email|address|ssid|uuid|guid|hostname|domain|url|key(?!board)|identity|identifier|fingerprint|\bhash\b|\btag\b') {
+            $kind='SensitiveOrUnidentified';$current=if ([string]::IsNullOrWhiteSpace([string]$current)) {''} else {'[redacted]'}
+        } else {
+            # Only trust choice labels as enumerations if a provider supplies an option list.
+            $enum=$actual -match 'Enumeration' -or $Class -match 'Enumeration'
+            if ($enum) {
+                $choices=@($Row.PossibleValues | Where-Object {$null -ne $_} | Select-Object -First 32)
+                $labels=@($Row.PossibleValuesDescription | Where-Object {$null -ne $_} | Select-Object -First 32)
+                if ($choices.Count -and $choices.Count -eq $labels.Count) {
+                    $rawCodes=@($choices | ForEach-Object {Convert-ItadFirmwareFlag $_ $false})
+                    if (@($Row.CurrentValue).Count -eq 1 -and [string]$Row.CurrentValue -match '^(?:\d{1,9}|0x[0-9a-f]{1,8})$') {$currentCode=[string]$Row.CurrentValue}
+                    $options=@($labels | ForEach-Object {Convert-ItadFirmwareFlag $_ $true})
+                } else {$options=@($choices | ForEach-Object {Convert-ItadFirmwareFlag $_ $true})}
+            }
+            # HP's base class Value sometimes contains the actual *selected option.
+            if (-not $options.Count -and $actual -notmatch 'String|Password' -and $Namespace -match 'root\\hp\\' -and [string]$Row.Value -match ',\s*\*|^\s*\*[^,]+,') {
+                $options=@(([string]$Row.Value -split ',') | Select-Object -First 32 | ForEach-Object {Convert-ItadFirmwareFlag $_ $true})
+            }
+            $v=([string]$current).Trim().TrimStart('*').Trim()
+            $current=Convert-ItadFirmwareFlag $v ([bool]($v -and $v -in $options))
+            if ($options.Count) {$kind='Enumeration'}
+            elseif ($current -eq '[redacted]') {$kind='FreeTextWithheld'}
+        }
+        [pscustomobject]@{
+            Provider="$Namespace\$Class";Class=(Convert-ItadFirmwareLabel $actual);Name=$name;Path=$path
+            ReadOnly=$(if ([string]$Row.IsReadOnly -in '0','1','True','False') {[string]$Row.IsReadOnly} else {$null})
+            Kind=$kind;Current=$current;CurrentCode=$currentCode;Options=@($options);OptionCodes=@($rawCodes);PasswordSet=$password;PasswordBits=$bits
+        }
+    }
     function Read-BiosClass($Namespace,$Class) {
         $key="$Namespace\$Class"
         try {
             $items=@(Get-CimInstance -Namespace $Namespace -ClassName $Class -OperationTimeoutSec 3 -ErrorAction Stop)
             $fwSources[$key]=@{State=$(if ($items.Count) {'Reported'} else {'Empty'});Count=$items.Count}
-            $items
         } catch {
             $fwErrors.Add($Class)
             $fwSources[$key]=@{State='Unavailable';HResult=('{0:X8}' -f $_.Exception.HResult);ErrorCategory=[string]$_.CategoryInfo.Category;ExceptionType=$_.Exception.GetType().Name}
+            return
         }
+        if ($null -ne $fwDumpRows) {
+            # Reuse the queried rows; no additional OEM requests or firmware changes.
+            $saved=0;$errors=0
+            $fwDumpTimer.Start()
+            try {
+                foreach ($entry in $items) {
+                    if ($fwDumpRows.Count -ge 1200 -or $fwDumpTimer.Elapsed.TotalSeconds -ge 3) {break}
+                    try {
+                        $fwDumpRows.Add((Convert-ItadFirmwareRow $Namespace $Class $entry))
+                        $saved++
+                    } catch {$errors++}
+                }
+            } finally {$fwDumpTimer.Stop()}
+            $fwDumpCoverage[$key]=@{Reported=$items.Count;Saved=$saved;Omitted=$items.Count-$saved;ProjectionErrors=$errors}
+        }
+        $items
     }
     function Convert-BiosPassword($Value) {
         if ($null -eq $Value) {return 'Unknown'}
@@ -919,7 +1636,11 @@ SLClose(context);
         }
         if ($raw.Count -gt 1) {return ''}
         $text=[string]$Row.Value
-        if ($text -match ',') {return [string](($text -split ',' | Where-Object {$_ -match '^\*'} | Select-Object -First 1))}
+        if ($text -match ',') {
+            $selected=@($text -split ',' | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '^\*'})
+            if ($selected.Count -eq 1) {return [string]$selected[0].TrimStart('*').Trim()}
+            return ''
+        }
         return $text
     }
     function Get-ItadAmt($Processor) {
@@ -953,14 +1674,19 @@ SLClose(context);
         } catch {$manual+='Management service query';$agentCoverage='Unavailable'}
         [pscustomobject]@{Evidence=$agent;Coverage=$agentCoverage;Manual=$manual}
     }
-    function Get-BenchFirmware($Maker,$Computer=$null,$Processor='') {
+    function Get-BenchFirmware($Maker,$Computer=$null,$Processor='',[switch]$CaptureInventory) {
+        $fwDumpRows=$null;$fwDumpTimer=$null;$fwDumpCoverage=[ordered]@{}
+        if ($CaptureInventory) {$fwDumpRows=[System.Collections.Generic.List[object]]::new();$fwDumpTimer=[Diagnostics.Stopwatch]::new()}
         $fwErrors=[System.Collections.Generic.List[string]]::new()
         $fwSources=[ordered]@{}
         $attrs=[ordered]@{}
         $passwords=@{}
         $passwordEvidence=[System.Collections.Generic.List[object]]::new()
         $attrEvidence=[System.Collections.Generic.List[object]]::new()
-        $manual=@(); $locks=@(); $review=@(); $required=@(); $rows=@(); $hpMode=$false
+        $manual=@(); $locks=@(); $review=@(); $required=@(); $rows=@()
+        $isHp=$Maker -match '\bHP\b|Hewlett'
+        $hpModeValues=@();$hpModeState='N/A';$hpAbsoluteAction='Unknown'
+        $hpActivationCandidates=[System.Collections.Generic.List[object]]::new()
         if ($Computer) {
             foreach ($key in 'AdminPasswordStatus','PowerOnPasswordStatus') {
                 $v=$Computer.$key
@@ -1020,9 +1746,17 @@ SLClose(context);
             elseif ($states -contains 'Clear') {$passwords[$key]='Clear'}
             else {$passwords[$key]='Unknown';if ($key -in $required) {$manual+=$key}}
         }
-        # HP's generic Activation Status is only meaningful in the Absolute context.
-        $hpAbsoluteContext=$Maker -match '\bHP\b|Hewlett' -and @($rows | Where-Object {"$($_.Name) $($_.AttributeName)" -match 'Absolute.*Permanent.*Disable'}).Count -gt 0
+        # The HP Set Once command/request is not the read-only permanent-disable state.
+        # A generic Activation Status can belong to another feature. Bind it only
+        # to an explicit Absolute path or a unique candidate and real companion state.
+        $hpPermanentName='^(?:Absolute(?: Persistence Module)? Permanent Disable|Permanent Disable Absolute(?: Persistence Module)?)$'
+        $hpAbsoluteContext=$isHp -and @($rows | Where-Object {
+            $n=if ($_.AttributeName) {[string]$_.AttributeName} else {[string]$_.Name}
+            $n=$n.Trim() -replace '[\u00AE\u2122]',''
+            $n -match $hpPermanentName -and ([string](Get-BiosRowValue $_)).Trim().TrimStart('*').Trim() -in 'Yes','No'
+        }).Count -gt 0
         $activationRows=@($rows | Where-Object {$_.Name -eq 'Activation Status' -or $_.AttributeName -eq 'Activation Status'})
+        $activationValues=@($activationRows | ForEach-Object {([string](Get-BiosRowValue $_)).Trim().TrimStart('*')} | Select-Object -Unique)
         $absoluteObserved=$false; $absoluteConfig='Unknown'; $absoluteState='Unverified'
         foreach ($row in $rows) {
             $key=if ($row.AttributeName) {[string]$row.AttributeName} else {[string]$row.Name}
@@ -1031,18 +1765,60 @@ SLClose(context);
                 $pair=$row.CurrentSetting -split ',',2
                 $key=$pair[0]; $value=([string]$pair[1] -split ';')[0]
             }
-            if ($key -eq 'Activation Status' -and ($Maker -match '\bHP\b|Hewlett')) {
-                if ([string]$row.Path -match 'Absolute' -or ($hpAbsoluteContext -and @($activationRows | ForEach-Object {Get-BiosRowValue $_} | Select-Object -Unique).Count -eq 1 -and $value -match '^(Inactive|Active|Permanently Disabled)$')) {$key='Absolute Activation Status'}
+            $key=$key.Trim() -replace '[\u00AE\u2122]',''
+            $value=([string]$value).Trim().TrimStart('*').Trim()
+            if ($isHp -and $key -eq 'Activation Status') {
+                $absPath=[string]$row.Path -match 'Absolute|Computrace'
+                $statusValue=$value -match '^(Inactive|Active|Permanently Disabled)$'
+                # Some HP providers expose just Security (or no Path) for all security rows.
+                $securityPath=[string]$row.Path -match '^(?:Security)?$'
+                $bound=$absPath -or ($hpAbsoluteContext -and $securityPath -and $activationValues.Count -eq 1 -and $statusValue)
+                $safeValue=if ($statusValue) {$value} elseif (-not $value) {'Empty'} else {'Unrecognized'}
+                $pathKind=if ($absPath) {'Absolute'} elseif ($securityPath) {'Security/unspecified'} else {'Other'}
+                $hpActivationCandidates.Add(@{Value=$safeValue;PathKind=$pathKind;Bound=[bool]$bound;ReadOnly=$row.IsReadOnly;Class=$row.CimClass.CimClassName})
+                if ($bound) {$key='Absolute Activation Status'} else {continue}
             }
-            if ($key -notmatch 'Absolute|Computrace|Enhanced BIOS Authentication Mode|Sure Admin|Supervisor Password|Intel.*(AMT|Manageability)') {continue}
-            $value=([string]$value).Trim().TrimStart('*')
+            if ($key -notmatch 'Absolute|Computrace|Enhanced BIOS Authentication Mode|EBAM|Sure Admin|Supervisor Password|Intel.*(AMT|Manageability)') {continue}
+            # Never log an authentication key or certificate, even when a BIOS
+            # exposes it as an ordinary string setting.
+            if ($isHp -and $key -match 'Enhanced BIOS Authentication Mode|EBAM|Sure Admin' -and
+                $key -match 'Key|Certificate|Credential|Payload') {
+                $presence=if ([string]::IsNullOrWhiteSpace($value) -or $value -match '^(Not Present|None|Not Set)$') {'Empty/not present'} else {'Present (redacted)'}
+                $attrs[$key]=$presence
+                $attrEvidence.Add(@{Name=$key;Value=$presence;Class=$row.CimClass.CimClassName;ReadOnly=$row.IsReadOnly;RawCurrent=@()})
+                continue
+            }
+            if ($isHp -and $key -match '^(Enhanced BIOS Authentication Mode|EBAM Current State|HP Sure Admin(?: Mode| Status| Current State)?|Sure Admin(?: Mode| Status| Current State)?)$') {
+                $mode=if ($value -match '^(Enabled?|On|Active|1)$') {'Enabled'} elseif ($value -match '^(Disabled?|Off|Inactive|0)$') {'Disabled'} else {'Unverified'}
+                $hpModeValues+=$mode
+                $attrs[$key]=$mode
+                $attrEvidence.Add(@{Name=$key;Value=$mode;Class=$row.CimClass.CimClassName;ReadOnly=$row.IsReadOnly;RawCurrent=@()})
+                continue
+            }
+            if ($isHp -and $key -match 'Enhanced BIOS Authentication Mode|EBAM|Sure Admin') {
+                # Auxiliary version/counter/action fields do not tell us whether EBAM is enabled.
+                $aux=if ($key -match 'Version|Counter' -and $value -match '^[0-9.]{1,32}$') {$value} elseif (-not $value) {'Empty'} else {'Present (redacted)'}
+                $attrs[$key]=$aux
+                $attrEvidence.Add(@{Name=$key;Value=$aux;Class=$row.CimClass.CimClassName;ReadOnly=$row.IsReadOnly;RawCurrent=@()})
+                continue
+            }
+            if ($isHp -and $key -match 'Absolute|Computrace' -and $key -match 'Set Once') {
+                $request=if ($value -in 'Yes','No') {$value} else {'Unknown'}
+                if ($hpAbsoluteAction -ne 'Yes') {$hpAbsoluteAction=$request}
+                $attrs[$key]=$request
+                $attrEvidence.Add(@{Name=$key;Value=$request;Class=$row.CimClass.CimClassName;ReadOnly=$row.IsReadOnly;RawCurrent=@()})
+                continue
+            }
             $attrs[$key]=$value
-            $attrEvidence.Add(@{Name=$key;Value=$value;Class=$row.CimClass.CimClassName;ReadOnly=$row.IsReadOnly;RawCurrent=@($row.CurrentValue)})
+            $attrEvidence.Add(@{Name=$key;Value=$value;Class=$row.CimClass.CimClassName;ReadOnly=$row.IsReadOnly;RawCurrent=@($row.CurrentValue);PathKind=$(if ($isHp -and [string]$row.Path -match 'Absolute|Computrace') {'Absolute'} else {$null})})
             if ($key -match 'Absolute|Computrace') {
                 if ($key -match 'Version') {continue}
                 if ($key -match 'Permanent.*Disable' -and $value -in 'Yes','No') {
-                    $absoluteObserved=$true
+                    if ($isHp -and $key -notmatch $hpPermanentName) {continue}
+                    # No means available, not an inactive subscription.
+                    if (-not $isHp -or $value -eq 'Yes') {$absoluteObserved=$true}
                     if ($value -eq 'Yes') {$absoluteConfig='Permanently disabled';if ($absoluteState -ne 'Active') {$absoluteState='Permanently disabled'}}
+                    elseif ($isHp -and $absoluteConfig -eq 'Unknown') {$absoluteConfig='Available'}
                     continue
                 }
                 if ($value -match '^(Activated|Active|Locked|Activated and Locked)$') {$locks+="$key $value";$absoluteState='Active';$absoluteObserved=$true}
@@ -1057,24 +1833,48 @@ SLClose(context);
                     $absoluteObserved=$true; $absoluteConfig=$value
                     $review+='Legacy Computrace Activate reported; verify actual activation'
                 } else {$manual+="$key state"}
-            } elseif ($key -match 'Sure Admin|Enhanced BIOS Authentication Mode') {
-                $hpMode=$true
-                if ($value -match '^(Enabled?|On|Active|1)$') {$locks+='HP Sure Admin enabled'}
-                elseif ($value -notmatch '^(Disabled?|Off|Inactive|0)$') {$manual+='Sure Admin state'}
             } elseif ($key -match 'Supervisor Password' -and $value -match '^(Installed|Set|Enabled)$') {$locks+='Supervisor password'}
         }
-        if (-not $absoluteObserved) {$manual+='Absolute state'}
-        if ($Maker -match '\bHP\b|Hewlett' -and -not $hpMode) {$manual+='Sure Admin status'}
+        if (-not $absoluteObserved) {
+            if ($isHp) {$manual+='Absolute activation status'} else {$manual+='Absolute state'}
+        }
+        if ($isHp) {
+            if ($hpModeValues -contains 'Enabled') {$hpModeState='Enabled';$locks+='HP Sure Admin enabled'}
+            elseif ($hpModeValues -contains 'Disabled') {$hpModeState='Disabled'}
+            else {$hpModeState='Unverified';$manual+='Sure Admin state'}
+        }
         $agentResult=Get-BenchAgents
         $agent=@($agentResult.Evidence); $agentCoverage=$agentResult.Coverage
         $manual+=@($agentResult.Manual)
         $amt=Get-ItadAmt $Processor
         if ($amt.State -eq 'REVIEW') {$review+=$amt.Detail}
+        $manual=@($manual | Select-Object -Unique);$locks=@($locks | Select-Object -Unique)
         $state='OK'; $detail="Passwords clear in reported OEM fields | Absolute $absoluteConfig / $absoluteState"
-        if ($manual.Count) {$state='RECHECK'; $detail='Check manually - '+(($manual | Select-Object -Unique) -join ', ')}
+        if ($isHp) {$detail+=" | Sure Admin $hpModeState"}
+        if ($manual.Count) {$state='RECHECK'; $detail='Check manually - '+($manual -join ', ');if ($isHp -and $hpModeState -eq 'Disabled') {$detail+=' | Sure Admin disabled'}}
         if ($agent.Count -or $review.Count) {$state='REVIEW'; $detail=(@($review)+@($agent | ForEach-Object {"Agent evidence: $_"})) -join ', '}
-        if ($locks.Count) {$state='HOLD'; $detail=($locks | Select-Object -Unique) -join ', '}
-        [pscustomobject]@{State=$state;Detail=$detail;Passwords=$passwords;PasswordEvidence=$passwordEvidence.ToArray();Attributes=$attrs;AttributeEvidence=$attrEvidence.ToArray();Providers=$fwSources;Absolute=@{Configuration=$absoluteConfig;Activation=$absoluteState;Reported=$absoluteObserved};AMT=$amt;Locks=$locks;Manual=$manual;Review=$review;Agent=$agent;AgentCoverage=$agentCoverage;Unavailable=$fwErrors.ToArray()}
+        if ($locks.Count) {$state='HOLD'; $detail=$locks -join ', '}
+        $flagInventory=$null
+        if ($CaptureInventory) {
+            $reported=0
+            foreach ($source in $fwDumpCoverage.Values) {$reported+=$source.Reported}
+            $saved=$fwDumpRows.Count
+            $captureState=if (-not $fwSources.Count) {'Unsupported'} elseif (-not $reported) {'Unavailable'} elseif ($saved -lt $reported -or $fwErrors.Count) {'Partial'} else {'Collected'}
+            $flagInventory=[pscustomobject]@{
+                Schema=1;Status=$captureState;Manufacturer=$Maker;Model=$Computer.Model;CaptureUtc=[datetime]::UtcNow.ToString('o')
+                Reported=$reported;Saved=$saved;Omitted=$reported-$saved;QueryCoverage=$fwSources;RowCoverage=$fwDumpCoverage
+                Scope='Previously queried OEM provider rows only; bounded flag values and choices. Free text and sensitive values withheld. Not a firmware dump or cloud release check.'
+                Rows=$fwDumpRows.ToArray()
+            }
+        }
+        [pscustomobject]@{
+            FlagInventory=$flagInventory
+            State=$state;Detail=$detail;Passwords=$passwords;PasswordEvidence=$passwordEvidence.ToArray()
+            Attributes=$attrs;AttributeEvidence=$attrEvidence.ToArray();Providers=$fwSources
+            Absolute=@{Configuration=$absoluteConfig;Activation=$absoluteState;Reported=$absoluteObserved;SetOnceRequest=$hpAbsoluteAction;HpActivationCandidates=$hpActivationCandidates.ToArray()}
+            SureAdmin=@{State=$hpModeState;ModeReadings=@($hpModeValues | Select-Object -Unique)}
+            AMT=$amt;Locks=$locks;Manual=$manual;Review=$review;Agent=$agent;AgentCoverage=$agentCoverage;Unavailable=$fwErrors.ToArray()
+        }
     }
     function Get-PortableRadio($Radio,$Service) {
         $status='Unknown'
@@ -1938,7 +2738,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $ev=$Meta.AutopilotEvidence
         $mask=Convert-ItadMask $diag.CloudAssignedOobeConfig
         $lines=[Collections.Generic.List[string]]::new()
-        $lines.Add("AP86 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
+        $lines.Add("AP89 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
         $lines.Add("UTC $(Format-ItadTime $Meta.CaptureUtc) boot $(Format-ItadTime $Meta.LastBootUtc) tz=$($State.UtcOffsetMinutes)m W32=$Service")
         if ($Meta.Clock) {
             $c=$Meta.Clock
@@ -2080,7 +2880,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                     $display=@($display | Select-Object -First $head)+@($display | Select-Object -Last ($limit-$head))
                 }
                 foreach ($line in $display) {
-                    $color=if ($line -match '^AP86|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
+                    $color=if ($line -match '^AP89|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
                     if ($line.Length -gt $screenWidth) {$line=$line.Substring(0,$screenWidth-3)+'...'}
                     Write-Host $line -ForegroundColor $color
                 }
@@ -2249,22 +3049,29 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             $historyRows=@($events | Where-Object {$_ -match '"Source":"Autopilot"'} | ForEach-Object {ConvertFrom-Json -InputObject $_})
             $apHistory=Get-ItadApHistorySummary $historyRows
             $checks=[ordered]@{Inventory=$inventory.State;Activation=$license.State;Autopilot=$DecisionAp.State;Management=$management.State;Wifi=$w.State;Bluetooth=$b.State;Devices=$drivers.State;Servicing=$servicing.State}
+            $laptopRow=Get-ItadLaptopRow $shape.Portable $qaSession.Laptop
+            if ($shape.Portable) {$checks.LaptopHardware=$laptopRow.State}
             $checks.Firmware=$firmware.State
             $checks.TPM=$tpmCheck.State
             $checks.Services=$platformCheck.State
             $checks.Image=if ($qaSession.ImageConcern) {'RECHECK'} else {'Not fully verified'}
+            $flagExport=if ($firmwareFlags) {$firmwareFlags} else {[pscustomobject]@{Schema=1;Status='NotCollected';Reported=0;Saved=0;Omitted=0;Rows=@()}}
             $summary=[ordered]@{
+                FirmwareInventory=@{File='firmware-flags.json';Status=$flagExport.Status;Reported=$flagExport.Reported;Saved=$flagExport.Saved;Omitted=$flagExport.Omitted}
                 RecommendedAction=(Get-ItadCurrentRecommendation $DecisionAp $DecisionPass);AutopilotHistory=$apHistory;Privilege=$qaSession.Privilege;SetupContext=$DecisionAp.SetupContext
                 FormFactor=$shape;Firmware=$firmware;TPM=$tpmCheck
-                Schema=2;Revision='1.0.44-r86';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
+                WindowsAutomaticPass=$benchAutoPass;LaptopHardware=$laptopRow
+                Schema=2;Revision='1.0.47-r89';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
                 Session=$qaSession.Id;Export=$qaSession.Exports;StartedUtc=$qaSession.Start;CaptureUtc=$stamp.ToString('o');Stage=$Stage;Verdict=$verdict;Storage=[regex]::Match([string]$inventory.Detail,'[0-9,.]+ GiB storage').Value
                 LastBootUtc=$(if ($os.LastBootUpTime) {$os.LastBootUpTime.ToUniversalTime().ToString('o')} else {$null})
                 Checks=$checks;SkippedChecks=@($qaSession.SkippedChecks);Oobe=$DecisionAp.InOobe;PersonalScreenObserved=[bool]$flow.Evidence;AutopilotEvidence=$DecisionAp.Evidence;LocalManagement=$management.Evidence;WifiEvidence=$w.Evidence
                 Clock=$qaSession.Clock;ApBookmark=$apBookmark;ShellBookmark=$shellBookmark;Events=$coverage;TraceErrors=$qaSession.Errors;DriverRestart=[bool]$benchDriverRestart
                 Scope='Local bench evidence only. Cloud deregistration and shipment are unverified. Times use the device clock.'
             }
-            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r86","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
+            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r89","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
             $notes+="NEXT | $($summary.RecommendedAction.Text)"
+            if ($shape.Portable) {$notes+="Laptop hardware: $($laptopRow.Detail) | laptop-hardware.json"}
+            $notes+="Firmware flags: $($flagExport.Status) | $($flagExport.Saved)/$($flagExport.Reported) rows | firmware-flags.json"
             if ($apHistory.FirstPositive) {$notes+="First retained positive AP evidence: record #$($apHistory.FirstPositive.Record), event $($apHistory.FirstPositive.Event), $($apHistory.FirstPositive.Utc) (device clock)."}
             $notes+="AP history: $($apHistory.Retained) retained; $($apHistory.PositiveEvidenceCount) positive indicators; Tag empty $($apHistory.TagEmptyCount); DDS empty $($apHistory.DdsEmptyCount)."
             $notes+=''
@@ -2281,6 +3088,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                 'drivers.jsonl'=(@($qaSession.Rows | Where-Object {$_ -match '"Kind":"Driver'}) -join [Environment]::NewLine)
                 'windows-health.json'=(@{Services=$platformCheck;LicenseRead=$licenseRead;ActivationAttempt=$attemptOutcome;ImageFiles=$qaSession.ImageFiles;Integrity=$qaSession.Integrity;ImageConcern=[bool]$qaSession.ImageConcern;SkippedChecks=@($qaSession.SkippedChecks);LookupClues=$lookupClues} | ConvertTo-Json -Depth 8)
                 'firmware.json'=(@{Firmware=$firmware;Chassis=$shape;TPM=$tpmCheck} | ConvertTo-Json -Depth 6)
+                'firmware-flags.json'=($flagExport | ConvertTo-Json -Depth 8)
                 'autopilot.txt'=($photo.Overview -join [Environment]::NewLine)
                 'autopilot.json'=($photo | ConvertTo-Json -Depth 7)
                 'SUMMARY.txt'=($notes -join [Environment]::NewLine)
@@ -2288,6 +3096,9 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                 'session.jsonl'=($qaSession.Rows -join [Environment]::NewLine)
                 'events.jsonl'=($events -join [Environment]::NewLine)
                 'state.json'=($state | ConvertTo-Json -Depth 9)
+            }
+            if ($shape.Portable) {
+                $files['laptop-hardware.json']=(@{Serial=$tag;Model=$sys.Model;Session=$qaSession.Id;AutomaticPass=$benchAutoPass;Verdict=$laptopRow;Hardware=$qaSession.Laptop;Scope='Technician confirmation, no video/audio or raw keystrokes saved.'} | ConvertTo-Json -Depth 8)
             }
             if ((Find-ItadUsb) -ne $folder) {throw 'USB destination changed during capture.'}
             $day=Get-ItadDayFolder $folder $stamp
@@ -2331,7 +3142,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $safeSerial=[regex]::Replace($BiosSerial,'[^A-Za-z0-9_-]','_')
         $safeSerial=$safeSerial.Substring(0,[Math]::Min($safeSerial.Length,64))
         $receipt=[ordered]@{
-            Schema=1; Revision='1.0.44-r86'; Utc=[datetime]::UtcNow.ToString('o')
+            Schema=1; Revision='1.0.47-r89'; Utc=[datetime]::UtcNow.ToString('o')
             Serial=$BiosSerial; Model=$SystemModel; OsBuild=$OsBuild
             LastBootUtc=$(if ($Boot) {$Boot.ToUniversalTime().ToString('o')} else {$null})
             Stage=$Stage; Privilege=$qaSession.Privilege; SetupContext=$Ap.SetupContext; SkippedChecks=@($qaSession.SkippedChecks); Verdict=$(if ($Pass) {'PASS'} else {'HOLD'})
@@ -2340,6 +3151,8 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             AutopilotEvidence=$Ap.Evidence; LocalManagement=$Management.State; LocalManagementEvidence=$Management.Evidence
             Wifi=$Wifi.State; Bluetooth=$Bt.State; Servicing=$Servicing.State
             PersonalScreenObserved=[bool]$flow.Evidence
+            WindowsAutomaticPass=$benchAutoPass;LaptopHardware=(Get-ItadLaptopRow $shape.Portable $qaSession.Laptop)
+            LaptopTests=$(if ($shape.Portable) {$qaSession.Laptop.Tests} else {$null})
             # No cloud tenant identifiers, emails, keys, raw event messages, or customer files.
         }
         $name='ITAD_{0}_{1}_{2}.json' -f $safeSerial,([datetime]::UtcNow.ToString('yyyyMMdd_HHmmss')),([guid]::NewGuid().ToString('N').Substring(0,8))
@@ -4061,7 +4874,7 @@ public sealed class WuCallback71 : IWuCallback71 {
         $tag=$tag.Substring(0,[Math]::Min(64,$tag.Length))
         $base='{0}_OOBE_TRACE_{1}_{2}_{3}' -f $tag,$stamp.ToString('yyyyMMdd_HHmmssZ'),$Meta.Id.Substring(0,12),([guid]::NewGuid().ToString('N').Substring(0,6))
         $readme=@"
-ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r86
+ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r89
 This is diagnostic evidence, not a QA pass or cloud release certificate.
 Order within one event channel by Epoch and Record, not UTC.
 Within a segment use ElapsedMs. Across segments compare boot, event records and manual markers.
@@ -4084,7 +4897,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
             $root=Get-OobeTraceRoot
             while ($true) {
                 $meta=Read-OobeTraceJson $root 'meta.json'
-                Show-ItadSection 'OOBE TRACE / LAB MODE r86'
+                Show-ItadSection 'OOBE TRACE / LAB MODE r89'
                 Write-Host '  Observe setup normally. This does not run activation, sync time, or change provisioning.'
                 if (-not $meta) {
                     Write-Host '  [S] Start from current screen    [Enter] Exit'
@@ -4095,7 +4908,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     $full=(Read-Host '  Full forensic capture? [Y/n]') -ne 'n'
                     if ([IO.Directory]::Exists($root) -and @([IO.Directory]::EnumerateFileSystemEntries($root)).Count) {throw 'Existing incomplete trace folder; inspect before starting another.'}
                     [void][IO.Directory]::CreateDirectory($root)
-                    $meta=[ordered]@{Schema=1;Revision='r86';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
+                    $meta=[ordered]@{Schema=1;Revision='r89';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'meta.json')) $meta
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'navigation.json')) (Get-OobeTraceNavigation)
                     Add-OobeTraceMarker $root 'Start' 'Start'
@@ -4184,7 +4997,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
         Write-Host "OOBE trace preflight unavailable: $($_.Exception.Message)" -ForegroundColor Yellow
         return
     }
-    $qaSession=@{Id=[guid]::NewGuid().ToString('N');Start=[datetime]::UtcNow.ToString('o');Timer=[Diagnostics.Stopwatch]::StartNew();Rows=[Collections.Generic.List[string]]::new();Errors=0;Exports=0;Used=$false;SkippedChecks=@();Integrity=@();ImageConcern=$false}
+    $qaSession=@{Id=[guid]::NewGuid().ToString('N');Start=[datetime]::UtcNow.ToString('o');Timer=[Diagnostics.Stopwatch]::StartNew();Rows=[Collections.Generic.List[string]]::new();Errors=0;Exports=0;Used=$false;SkippedChecks=@();Integrity=@();ImageConcern=$false;Laptop=(New-ItadLaptopState)}
     $qaSession.Privilege=Get-ItadPrivilegeStatus
     $benchDriverRestart=$false
     $apBookmark=Get-Bookmark 'Microsoft-Windows-ModernDeployment-Diagnostics-Provider/Autopilot'
@@ -4206,12 +5019,13 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
     $inventory=$null
     $shape=[pscustomobject]@{Kind='Unknown';Portable=$false}
     $managementWorker=$null
-    Write-Host '  ITAD  /  BENCH QA    1.0.44 (r86)    Checking hardware and setup...' -ForegroundColor Cyan
+    Write-Host '  ITAD  /  BENCH QA    1.0.47 (r89)    Checking hardware and setup...' -ForegroundColor Cyan
     try {
         while ($true) {
             $qaSession.SkippedChecks=@()
             $skipped=Result 'RECHECK' 'Not checked this run.'
             $license=$ap=$w=$b=$drivers=$management=$firmware=$tpmCheck=$servicing=$platformCheck=$skipped
+            $firmwareFlags=$null
             $canConfirm=$false;$inOobe=$false;$lookupClues=$null;$bad=@();$net=@();$link=$null
             $licenseRead=$null
             $qaSession.LastLookupClues=$null
@@ -4248,12 +5062,14 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
             } else {[void](Invoke-ItadBenchClock $sys.PartOfDomain $suspectClock)}
             Show-Row 'Clock' (Get-ItadClockRow $qaSession.Clock)
             try {
-                $fw=Invoke-ItadReadStage 'Firmware' 24 @('Result','Get-BenchChassis','Get-BenchTpm','Read-BiosClass','Convert-BiosPassword','Get-BiosRowValue','Get-ItadAmt','Get-BenchAgents','Get-BenchFirmware') {
+                $fw=Invoke-ItadReadStage 'Firmware' 27 @('Result','Get-BenchChassis','Get-BenchTpm','Convert-ItadFirmwareLabel','Convert-ItadFirmwareFlag','Convert-ItadFirmwareRow','Read-BiosClass','Convert-BiosPassword','Get-BiosRowValue','Get-ItadAmt','Get-BenchAgents','Get-BenchFirmware') {
                     $shape=Get-BenchChassis $data.Sys.Model
-                    $firmware=Get-BenchFirmware $data.Sys.Manufacturer $data.Sys $data.Cpu
-                    [pscustomobject]@{Shape=$shape;Firmware=$firmware}
+                    $firmware=Get-BenchFirmware $data.Sys.Manufacturer $data.Sys $data.Cpu -CaptureInventory
+                    $flags=$firmware.FlagInventory
+                    $firmware.PSObject.Properties.Remove('FlagInventory')
+                    [pscustomobject]@{Shape=$shape;Firmware=$firmware;FlagInventory=$flags}
                 } @{Sys=$sys;Cpu=$cpu.Name}
-                $shape=$fw.Shape;$firmware=$fw.Firmware
+                $shape=$fw.Shape;$firmware=$fw.Firmware;$firmwareFlags=$fw.FlagInventory
                 if ($shape.Portable) {$expectOnboardRadios=$true}
             } catch {$firmware=Result RECHECK "Firmware query incomplete: $($_.Exception.Message)"}
             try {$tpmCheck=Invoke-ItadReadStage 'TPM' 12 @('Get-BenchTpm') {Get-BenchTpm $data} $cpu.Name}
@@ -4484,14 +5300,15 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     Get-RestartStatus
                 } $benchDriverRestart
             } catch {$servicing=Result RECHECK 'Servicing status unavailable.'}
-            $benchPass=Test-BenchPass $inventory $license $ap $w $b $management $benchDriverRestart
-            if (-not (Test-ItadHealthGate $qaSession.SkippedChecks $firmware $tpmCheck $platformCheck $qaSession.ImageConcern) -or -not (Test-ItadPrivilegeGate $qaSession.Privilege)) {$benchPass=$false}
+            $benchAutoPass=Test-BenchPass $inventory $license $ap $w $b $management $benchDriverRestart
+            if (-not (Test-ItadHealthGate $qaSession.SkippedChecks $firmware $tpmCheck $platformCheck $qaSession.ImageConcern) -or -not (Test-ItadPrivilegeGate $qaSession.Privilege)) {$benchAutoPass=$false}
+            $benchPass=$benchAutoPass -and (Test-ItadLaptopGate $shape.Portable $qaSession.Laptop)
             Show-ItadBench
             $traceState=$null
             if (-not @($qaSession.SkippedChecks | Where-Object {$_}).Count) {$traceState=Get-ItadState}
             Add-ItadTrace 'BenchResult' ([ordered]@{
                 RecommendedAction=(Get-ItadCurrentRecommendation $ap $benchPass)
-                Serial=$bios.SerialNumber;Pass=$benchPass;Inventory=$inventory.State;Activation=(Get-ItadObservation $license);Autopilot=(Get-ItadObservation $ap)
+                Serial=$bios.SerialNumber;Pass=$benchPass;AutomaticPass=$benchAutoPass;LaptopHardware=(Get-ItadLaptopRow $shape.Portable $qaSession.Laptop);Inventory=$inventory.State;Activation=(Get-ItadObservation $license);Autopilot=(Get-ItadObservation $ap)
                 Wifi=(Get-ItadObservation $w);Bluetooth=(Get-ItadObservation $b);Management=(Get-ItadObservation $management);Servicing=$servicing.State
                 Clock=$qaSession.Clock;Firmware=$firmware;TPM=$tpmCheck;Chassis=$shape;Services=$platformCheck;ImageConcern=[bool]$qaSession.ImageConcern
                 RadioExpected=$expectOnboardRadios;PersonalScreenObserved=[bool]$flow.Evidence;DeviceState=$drivers.State
@@ -4500,6 +5317,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                 SkippedChecks=@($qaSession.SkippedChecks);State=$traceState
             })
             $actions=@('R Recheck','D Drivers','L Logs / USB','U Save ZIP','F Full details','A AP evidence')
+            if ($shape.Portable) {$actions+='H Laptop hardware'}
             $actions+=@('N Network / time','C Clock / sync','T Troubleshoot','O OOBE R&D trace')
             if ($canConfirm) {$actions+='V Note personal setup'}
             $firstPrompt=$true
@@ -4512,10 +5330,18 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     continue
                 }
                 if ($action -eq 'F') {Show-ItadBench -Full;continue}
+                if ($action -eq 'H' -and $shape.Portable) {
+                    Add-ItadTrace 'Action' @{Key='H'}
+                    Show-ItadLaptopHardware $qaSession.Laptop
+                    $benchPass=$benchAutoPass -and (Test-ItadLaptopGate $shape.Portable $qaSession.Laptop)
+                    Show-ItadBench
+                    [void](Export-ItadBundle 'LAPTOP_HARDWARE' $ap $benchPass)
+                    continue
+                }
                 if ($action -eq 'O') {Show-OobeTraceMode;return}
                 if ($action -eq 'T') {
                     try {Show-ItadTroubleshoot} catch {Show-ItadText "Diagnostic unavailable: $($_.Exception.Message)" Yellow}
-                    if ($platformCheck.State -eq 'RECHECK' -or $qaSession.ImageConcern) {$benchPass=$false}
+                    if ($platformCheck.State -eq 'RECHECK' -or $qaSession.ImageConcern) {$benchPass=$false;$benchAutoPass=$false}
                     Show-ItadBench
                     [void](Export-ItadBundle 'DIAGNOSTIC' $ap $benchPass)
                     continue
@@ -4534,7 +5360,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     $clockClue=[bool]($suspectClock -or $ap.Evidence.ClockRecord -or $ap.Evidence.DdsScope -eq 'Time unverified' -or $ap.Detail -match 'clock (warning|discrepancy)')
                     [void](Invoke-ItadBenchClock $sys.PartOfDomain $clockClue)
                     Show-Row 'Clock' (Get-ItadClockRow $qaSession.Clock) -Full
-                    if ($qaSession.Clock.After.Quality -eq 'Skipped' -or (Test-ItadSkipped 'Windows Time synchronization')) {$benchPass=$false}
+                    if ($qaSession.Clock.After.Quality -eq 'Skipped' -or (Test-ItadSkipped 'Windows Time synchronization')) {$benchPass=$false;$benchAutoPass=$false}
                     # Always recompute the bench verdict after this potentially changing operation.
                     # Reuse this just-measured sample on the immediately following sweep.
                     $qaSession.ClockReuse=$true
@@ -4546,6 +5372,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     Repair-Radios
                     if ($qaSession.DriverReboot) {$benchDriverRestart=$true}
                     if (-not $qaSession.RepairAttempt) {Show-ItadBench;continue}
+                    if ($shape.Portable) {Reset-ItadLaptopPasses $qaSession.Laptop}
                 }
                 if ($action -eq 'V' -and -not $canConfirm) {continue}
                 break
@@ -4565,7 +5392,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                         catch {$platformCheck=Result RECHECK 'Final service status unavailable.'}
                         Add-ItadTrace ServiceHealthFinal $platformCheck
                         if ($platformCheck.State -eq 'RECHECK' -or $qaSession.ImageConcern) {
-                            $benchPass=$false
+                            $benchPass=$false;$benchAutoPass=$false
                             [void](Export-ItadBundle 'CANCELLED' $ap $false)
                             Show-Row 'Services' $platformCheck -Full
                             Show-ItadText 'Windows health changed; shutdown cancelled. Press R.' Yellow
@@ -4574,6 +5401,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                         try {$tpmCheck=Invoke-ItadReadStage 'Final TPM' 12 @('Get-BenchTpm') {Get-BenchTpm $data} $cpu.Name; Add-ItadTrace TPMReadiness $tpmCheck.Evidence; $finalAp=Read-ItadApStage $os.LastBootUpTime}
                         catch {$finalAp=Result 'RECHECK' $_.Exception.Message}
                         if (@($qaSession.SkippedChecks).Count -or -not (Test-AutopilotPass $finalAp)) {
+                            $benchPass=$false;$benchAutoPass=$false
                             Add-ItadTrace 'ShutdownCancelled' (Get-ItadObservation $finalAp)
                             [void](Export-ItadBundle 'CANCELLED' $finalAp $false)
                             Show-Row 'Autopilot' $finalAp
@@ -4588,7 +5416,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                             $firmware.AgentCoverage=$lateAgents.Coverage
                             $firmware.Manual=@($firmware.Manual)+@($lateAgents.Manual)
                             $firmware.Detail=(@($lateAgents.Evidence)+@($lateAgents.Manual)) -join ', '
-                            $benchPass=$false
+                            $benchPass=$false;$benchAutoPass=$false
                             [void](Export-ItadBundle 'CANCELLED' $finalAp $false)
                             Show-Row 'Firmware' $firmware -Full
                             Write-Host 'Final agent check changed the verdict. Shutdown cancelled. Press R.' -ForegroundColor Yellow
