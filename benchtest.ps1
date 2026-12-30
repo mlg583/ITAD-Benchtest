@@ -1,4 +1,4 @@
-# ITAD bench check | Windows PowerShell 5.1 | Revision 85
+# ITAD bench check | Windows PowerShell 5.1 | Revision 86
 & {
     $ErrorActionPreference = 'Stop'
     function Get-StorageLabel {
@@ -129,9 +129,13 @@
             if ($Checks[$kind].State -in 'HOLD','REVIEW') {$locks+=$kind}
         }
         if ($Checks.License.State -eq 'REVIEW') {$locks+='Activation'}
+        if ($locks.Count -eq 1 -and $locks[0] -eq 'Autopilot' -and $a.State -eq 'REVIEW' -and $a.Evidence.Reason -in 'ReleaseReview','ReleaseReviewAfterFailure') {
+            return New-ItadRecommendation 'VerifyRelease' 'U' 'Earlier positive evidence; later empty DDS observed. Keep on HOLD. [U] Save ZIP and have lead verify tenant release; do not rely on personal sign-in alone.' 'Escalate'
+        }
         if ($locks.Count) {
             return New-ItadRecommendation 'EscalateLock' 'U' ("Keep on HOLD. [U] Save ZIP; refer "+($locks -join ' / ')+" to your lead for release or lock review.") 'Escalate'
         }
+        if ($Checks.Privilege -in 'Limited','Unknown') {return New-ItadRecommendation 'ElevatedRetest' 'U' 'Diagnostic-only session: use an authorized elevated PowerShell in OOBE and rerun before release.'}
         if ($Checks.ImageConcern) {return New-ItadRecommendation 'ImageReview' 'U' 'Keep on HOLD. [U] Save ZIP; review Windows image integrity with your lead, repair and retest.' 'Escalate'}
         if ($Checks.Pass) {
             if ($Checks.Servicing.State -eq 'RESTART') {return New-ItadRecommendation 'PassServicing' 'B' 'QA passed. Windows requests a restart; [B] restart and retest if needed.' 'Advisory'}
@@ -161,6 +165,7 @@
         if (-not (Test-AutopilotPass $a)) {
             if ($a.InOobe -eq $false) {return New-ItadRecommendation 'SetupContext' 'U' 'Autopilot unresolved outside confirmed OOBE. [U] Save ZIP and arrange a connected setup retest with your lead.'}
             if ($a.Evidence.OobeRoute.Kind -eq 'ZdpResume') {return New-ItadRecommendation 'OobeResume' 'B' 'Setup resumed after updates. [B] Restart connected and retest; if no fresh lookup, [U] save ZIP and refer to your lead.'}
+            if ($a.Evidence.Reason -eq 'LaterFailureAfterEmpty') {return New-ItadRecommendation 'FreshAutopilotRetest' 'B' 'Earlier DDS lookup completed, but a later request failed. [B] Restart connected and retest; [U] save ZIP if unresolved.'}
             if ($a.Detail -match 'download failed|failed \(826\)|network|connectivity|no active physical') {return New-ItadRecommendation 'AutopilotNetwork' 'N' '[N] Check network/time, ensure Ethernet is online, then [R] recheck; restart connected if still unresolved.'}
             return New-ItadRecommendation 'AutopilotPending' 'R' 'Connect Ethernet, allow the lookup to finish, then [R] recheck. If still held, restart connected and save ZIP for your lead.'
         }
@@ -181,12 +186,13 @@
             Pass=$DecisionPass;Autopilot=$DecisionAp;Inventory=$inventory;License=$license
             Wifi=$WifiResult;Bluetooth=$BluetoothResult;Management=$management;Firmware=$firmware;Tpm=$tpmCheck
             Services=$platformCheck;Servicing=$servicing;Clock=$qaSession.Clock;DriverRestart=$benchDriverRestart
-            Skipped=$qaSession.SkippedChecks;ImageConcern=$qaSession.ImageConcern
+            Skipped=$qaSession.SkippedChecks;ImageConcern=$qaSession.ImageConcern;Privilege=$qaSession.Privilege
         }
     }
     function Show-ItadBench([switch]$Full) {
-        Show-ItadSection 'ITAD  /  BENCH QA    r85'
+        Show-ItadSection 'ITAD  /  BENCH QA    r86'
         $reasons=@()
+        if ($qaSession.Privilege -in 'Limited','Unknown') {$reasons+='Diagnostic-only access'}
         if (@($qaSession.SkippedChecks).Count) {$reasons+='Skipped checks'}
         if ($platformCheck.State -eq 'RECHECK' -or $qaSession.ImageConcern) {$reasons+='Windows health'}
         if ($firmware.State -ne 'OK') {$reasons+='Firmware'}
@@ -212,6 +218,7 @@
             } else {Show-ItadText ($specs -join ' | ')}
         } else {Show-Row 'System' $inventory -Full}
         Write-Host ''
+        if ($qaSession.Privilege -in 'Limited','Unknown') {Show-Row 'Access' (Result RECHECK 'No verified administrator token; firmware/TPM evidence may be incomplete.') -Full:$Full}
         Show-Row 'Autopilot' $ap -Full:$Full
         if ($qaSession.Clock) {Show-Row 'Clock' (Get-ItadClockRow $qaSession.Clock) -Full:$Full}
         if ($Full -and $qaSession.Clock) {Show-ItadText ($qaSession.Clock | ConvertTo-Json -Depth 6 -Compress)}
@@ -304,7 +311,7 @@
         } finally {if ($worker) {Remove-Job $worker -Force -ErrorAction SilentlyContinue}}
     }
     function Read-ItadApStage($Boot,[switch]$Diagnostic) {
-        $fns='Result','Get-Autopilot','Read-ApDecision','Get-ApTransition','Test-FreshEvent','Test-ServiceOutcome','Update-DdsEvidence','Test-EmptyDds','Get-OobeLabel','Test-AutopilotPass','Test-DdsTenantConflict','Get-DdsTenantConflict','Get-BenchAutopilot','Get-ItadObservation','Get-ItadFlags','Add-ItadTrace','Get-ItadLookupClues','Get-ItadErrorCodes','Get-DdsCacheNote','Get-ItadOobeRouteSignal'
+        $fns='Result','Get-Autopilot','Read-ApDecision','Get-ApTransition','Test-FreshEvent','Test-ServiceOutcome','Update-DdsEvidence','Test-ItadApPositive','Get-ItadDdsHistory','New-ItadApEventHold','Test-EmptyDds','Get-OobeLabel','Test-AutopilotPass','Test-DdsTenantConflict','Get-DdsTenantConflict','Get-BenchAutopilot','Get-ItadObservation','Get-ItadFlags','Add-ItadTrace','Get-ItadLookupClues','Get-ItadErrorCodes','Get-DdsCacheNote','Get-ItadOobeRouteSignal'
         $reply=Invoke-ItadReadStage 'Autopilot evidence' 15 $fns {
             $apBookmark=$data.ApBookmark;$shellBookmark=$data.ShellBookmark;$shellLog=$data.ShellLog
             $flow=@{Start=$data.Flow.Start;Evidence=$data.Flow.Evidence}
@@ -711,6 +718,7 @@ SLClose(context);
             return
         }
         $signal=switch ($Event.Id) {
+            703 {if ($Event.Message -match '\bDdsZtdPolicyManager\b') {$Evidence.Clear()}}
             704 {if ($Event.Message -match 'retrieved an empty profile for DdsZtdPolicyManager\b') {'Empty'}}
             153 {
                 if ((Get-ApTransition $Event) -eq 'NotProvisioned') {'NotProvisioned'}
@@ -735,6 +743,61 @@ SLClose(context);
         # Keep the first qualifying record for each stage; later repeated terminal
         # state notifications do not erase a completed lookup.
         if (-not $Evidence.ContainsKey($signal)) {$Evidence[$signal]=$Event.RecordId}
+    }
+    function Test-ItadApPositive($Event) {
+        return ($Event.Id -in 111,163,809,908 -or
+            ($Event.Id -eq 153 -and (Get-ApTransition $Event) -eq 'Available') -or
+            ($Event.Id -eq 703 -and $Event.Message -match '\bDdsZtdPolicyManager\b'))
+    }
+    function Get-ItadDdsHistory($Events,$Bookmark,$Boot) {
+        # Read-only replay of the bounded retained sample. This is context, NEVER a pass gate.
+        # Split on current-window freshness changes; older sequence counts are observational.
+        $candidate=@{};$lastFresh=$null;$clear=$null;$positive=$null;$lastCompleted=$null
+        $seen=@{};$clearsAfter=@{};$count=0;$after=0;$lastFailure=$null;$lastDdsProfile=$null
+        foreach ($row in $Events) {
+            $fresh=Test-FreshEvent $row $Bookmark $Boot
+            if ($lastFresh -ne $fresh) {$candidate.Clear();$clear=$null}
+            $lastFresh=$fresh
+            if (Test-ItadApPositive $row) {
+                $positive=[pscustomobject]@{Id=$row.Id;Record=$row.RecordId;Fresh=[bool]$fresh}
+                if ($row.Id -eq 703) {$lastDdsProfile=$row.RecordId}
+                $after=0;$clearsAfter=@{};$clear=$null
+            }
+            if ($row.Id -eq 705) {
+                if ($row.Message -match '\bDdsZtdPolicyManager\b') {$clear=$row.RecordId}
+                # TAG-only clear is not a separate DDS acquisition.
+            }
+            if ($row.Id -in 171,172,314 -or ($row.Id -eq 826 -and $row.Message -notmatch 'PreassociationNotFound')) {
+                $lastFailure=[pscustomobject]@{Id=$row.Id;Record=$row.RecordId;Fresh=[bool]$fresh}
+                $clear=$null
+            }
+            if ($row.Id -eq 753) {$clear=$null}
+            Update-DdsEvidence $candidate $row
+            if ((Test-EmptyDds $candidate) -and -not $seen.ContainsKey([string]$candidate.Empty)) {
+                $seen[[string]$candidate.Empty]=$true;$count++
+                $scope=if ($fresh) {'Current window'} else {'Earlier / time unverified'}
+                $lastCompleted=[pscustomobject]@{
+                    Empty=$candidate.Empty;Saved=$candidate.Saved;Retrieved=$candidate.Retrieved
+                    NotProvisioned=$candidate.NotProvisioned;Complete=$candidate.Complete
+                    ClearRecord=$clear;Scope=$scope
+                }
+                if ($positive -and $candidate.Empty -gt $positive.Record) {
+                    $after++
+                    if ($clear -and $clear -gt $positive.Record -and $clear -lt $candidate.Empty) {$clearsAfter[[string]$clear]=$true}
+                }
+            }
+        }
+        [pscustomobject]@{
+            SampleCount=@($Events).Count;CompletedCount=$count;LatestCompleted=$lastCompleted
+            LatestPositive=$positive;LatestFailure=$lastFailure;LastDdsProfileRecord=$lastDdsProfile
+            CompletedAfterPositive=$after;DistinctClearsAfterPositive=$clearsAfter.Count
+            Scope='Bounded retained event sample; observational only, not cloud deregistration.'
+        }
+    }
+    function New-ItadApEventHold($Detail,$Reason,$Row,$History) {
+        $result=Result HOLD $Detail
+        $result | Add-Member NoteProperty Evidence ([pscustomobject]@{Reason=$Reason;PositiveRecord=$Row.RecordId;LookupHistory=$History})
+        return $result
     }
     function Test-EmptyDds($Evidence) {
         return ($Evidence.Empty -and $Evidence.NotProvisioned -and $Evidence.Retrieved -and
@@ -776,16 +839,34 @@ SLClose(context);
         elseif ($codes -contains 3 -or $codes -contains 15 -or $codes -contains 16) {$kind='Desktop'}
         [pscustomobject]@{Kind=$kind;Codes=$codes;Portable=$kind -eq 'Portable'}
     }
+    function Test-ItadPrivilegeGate($Privilege) {
+        return ($Privilege -eq 'Elevated')
+    }
+    function Get-ItadPrivilegeStatus {
+        try {
+            $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+            try {
+                $principal=[Security.Principal.WindowsPrincipal]::new($identity)
+                if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {return 'Elevated'}
+                return 'Limited'
+            } finally {$identity.Dispose()}
+        } catch {return 'Unknown'}
+    }
     function Get-BenchTpm($Processor) {
         $legacy=$Processor -match '(?i)\bi[3579]-[2-7]\d{3}(?!\d)|\bi[357]-\d{3}(?!\d)|\b[1-7](st|nd|rd|th) Gen Intel'
         $state='RECHECK'
-        $info=[ordered]@{CPU=$Processor;Legacy=$legacy;Utc=[datetime]::UtcNow.ToString('o');SpecVersion=$null;SpecQuery='Unknown'}
+        $info=[ordered]@{CPU=$Processor;Legacy=$legacy;Utc=[datetime]::UtcNow.ToString('o');SpecVersion=$null;SpecQuery='Unknown';Query='Unknown'}
         try {
             $t=Get-Tpm -ErrorAction Stop
             foreach ($n in 'TpmPresent','TpmReady','TpmEnabled','TpmActivated','TpmOwned','RestartPending','AutoProvisioning','ManufacturerIdTxt','ManufacturerVersion','LockedOut','LockoutCount','LockoutMax','LockoutHealTime') {
                 $info[$n]=$t.$n
             }
-            $detail="Present=$($t.TpmPresent) Ready=$($t.TpmReady) Restart=$($t.RestartPending)"
+            $info.Query=if ($null -eq $t.TpmPresent -or $null -eq $t.TpmReady) {'Incomplete'} else {'Reported'}
+            $shown=@(foreach ($key in 'TpmPresent','TpmReady','RestartPending') {
+                if ($null -eq $info[$key]) {'Unknown'} else {[string]$info[$key]}
+            })
+            $detail="Present=$($shown[0]) Ready=$($shown[1]) Restart=$($shown[2])"
+            if ($info.Query -eq 'Incomplete') {$detail+=' | Query incomplete'}
             if ($t.TpmPresent -eq $true -and $t.TpmReady -eq $true -and $t.LockedOut -ne $true -and $t.TpmEnabled -ne $false -and $t.TpmActivated -ne $false) {$state='OK'}
             if ($t.LockedOut -eq $true) {$detail+=' | Locked out'}
             if ($t.TpmPresent -eq $true) {
@@ -799,7 +880,7 @@ SLClose(context);
                     } else {$detail+=' | Spec version unverified'}
                 } catch {$detail+=' | Spec query unavailable'}
             }
-        } catch {$detail='TPM query unavailable'}
+        } catch {$info.Query='Unavailable';$info.HResult=('{0:X8}' -f $_.Exception.HResult);$info.ErrorCategory=[string]$_.CategoryInfo.Category;$detail='TPM query unavailable'}
         if ($state -ne 'OK') {
             if ($legacy) {$state='WARN'; $detail+=' | Legacy Intel'}
             else {$detail+=' | Check firmware or wait and press R'}
@@ -814,7 +895,7 @@ SLClose(context);
             $items
         } catch {
             $fwErrors.Add($Class)
-            $fwSources[$key]=@{State='Unavailable';HResult=('{0:X8}' -f $_.Exception.HResult)}
+            $fwSources[$key]=@{State='Unavailable';HResult=('{0:X8}' -f $_.Exception.HResult);ErrorCategory=[string]$_.CategoryInfo.Category;ExceptionType=$_.Exception.GetType().Name}
         }
     }
     function Convert-BiosPassword($Value) {
@@ -1008,6 +1089,7 @@ SLClose(context);
     function Get-Autopilot($Boot) {
         $pc='HKLM:\SOFTWARE\Microsoft\Provisioning\AutopilotPolicyCache'
         $cacheError=$false
+        $cacheAvailability='Unknown'
         try {
             if (Test-Path $pc -ErrorAction Stop) {
                 $flag=(Get-ItemProperty $pc -ErrorAction Stop).ProfileAvailable
@@ -1016,11 +1098,13 @@ SLClose(context);
                     $hold | Add-Member NoteProperty Evidence ([pscustomobject]@{Reason='PolicyCacheAvailable';ProfileAvailable=1})
                     return $hold
                 }
-                if ($null -ne $flag -and [string]$flag -ne '0') {$cacheError=$true}
+                if ([string]$flag -ceq '0' -and $flag -isnot [array]) {$cacheAvailability='0'}
+                elseif ($null -ne $flag) {$cacheError=$true}
             }
         } catch {$cacheError=$true}
         $decision=Read-ApDecision $Boot
-        if ($cacheError -and (Test-AutopilotPass $decision)) {return Result RECHECK 'Cannot verify policy cache.'}
+        if ($decision.Evidence) {$decision.Evidence | Add-Member NoteProperty PolicyCacheAvailability $cacheAvailability -Force}
+        if ($cacheError -and (Test-AutopilotPass $decision)) {$decision.State='RECHECK';$decision.Detail='Cannot verify policy cache. '+$decision.Detail}
         return $decision
     }
     function Read-ApDecision($Boot) {
@@ -1031,10 +1115,18 @@ SLClose(context);
         $tenantHint=$false
         $forcedInvalid=$false
         $forcedRaw=$null
+        $localDiag=$null
         if (Test-Path $path) {
             $policy=Get-ItemProperty $path
             $tenantHint=$policy.CloudAssignedTenantId -or $policy.CloudAssignedTenantDomain
             $forcedRaw=$policy.CloudAssignedForcedEnrollment
+            $localDiag=[pscustomobject]@{
+                TenantPresent=[bool]$tenantHint
+                ForcedEnrollment=$(if ([string]$forcedRaw -in '0','1' -and $forcedRaw -isnot [array]) {[string]$forcedRaw} else {'Unknown'})
+                ProfileNamePresent=[bool]$policy.DeploymentProfileName;MdmIdPresent=[bool]$policy.CloudAssignedMdmId
+                OobeMask=$(if ($policy.CloudAssignedOobeConfig -is [int] -or $policy.CloudAssignedOobeConfig -is [uint32]) {$policy.CloudAssignedOobeConfig} else {$null})
+                AuxiliaryForcedFlag=$(if ([string]$policy.isForcedEnrollmentEnabled -in '0','1' -and $policy.isForcedEnrollmentEnabled -isnot [array]) {[string]$policy.isForcedEnrollmentEnabled} else {'Unknown'})
+            }
             if ($null -ne $forcedRaw) {
                 if (($forcedRaw -is [int] -or $forcedRaw -is [long] -or $forcedRaw -is [uint32] -or $forcedRaw -is [string]) -and [string]$forcedRaw -ceq '1') {
                     return Result 'HOLD' 'Forced enrollment configured. Verify tenant release.'
@@ -1043,11 +1135,18 @@ SLClose(context);
             }
         }
         $log = 'Microsoft-Windows-ModernDeployment-Diagnostics-Provider/Autopilot'
-        $events = @(Get-WinEvent -FilterHashtable @{LogName=$log;Id=160,111,153,161,162,163,170,171,172,314,702,704,705,753,807,809,815,826,908} -MaxEvents 160 -ErrorAction SilentlyContinue -ErrorVariable apReadErrors)
-        if ($events.Count -eq 160 -and $Boot) {
-            $older=Get-WinEvent -FilterHashtable @{LogName=$log;Id=111,153,163,171,172,809,908;StartTime=$Boot} -ErrorAction SilentlyContinue
-            $older=@($older | Where-Object {$_ -and ($_.Id -ne 153 -or (Get-ApTransition $_) -eq 'Available')})
-            $events=@(@($events) + @($older) | Where-Object {$_} | Sort-Object RecordId -Descending -Unique)
+        $events = @(Get-WinEvent -FilterHashtable @{LogName=$log;Id=160,111,153,161,162,163,170,171,172,314,702,703,704,705,753,807,809,815,826,908} -MaxEvents 200 -ErrorAction SilentlyContinue -ErrorVariable apReadErrors)
+        if ($events.Count -ge 200) {
+            # A chatty OOBE session must not hide earlier positive DDS/assignment evidence.
+            # Sparse positives enlarge history only; they never supply negative sequence stages.
+            $olderPos=@(Get-WinEvent -FilterHashtable @{LogName=$log;Id=703,111,163,809,908} -MaxEvents 64 -ErrorAction SilentlyContinue -ErrorVariable apHistoryErrors |
+                Where-Object {$_ -and (Test-ItadApPositive $_)})
+            $apReadErrors=@(@($apReadErrors)+@($apHistoryErrors) | Where-Object {$_})
+            if ($Boot) {
+                $older=Get-WinEvent -FilterHashtable @{LogName=$log;Id=111,153,163,171,172,703,809,908;StartTime=$Boot} -ErrorAction SilentlyContinue
+                $older=@($older | Where-Object {$_ -and ($_.Id -ne 153 -or (Get-ApTransition $_) -eq 'Available')})
+            } else {$older=@()}
+            $events=@(@($events) + @($older) + @($olderPos) | Where-Object {$_} | Sort-Object RecordId -Descending -Unique)
         }
         $events=@($events | Where-Object {$_} | Sort-Object RecordId -Descending -Unique)
         $latestStart=$events | Where-Object Id -eq 160 | Select-Object -First 1
@@ -1068,9 +1167,11 @@ SLClose(context);
         $priorEmpty=$false
         $previousFresh=$null
         [array]::Reverse($events)
+        $lookupHistory=Get-ItadDdsHistory $events $apBookmark $Boot
+        $decisionReason='CurrentEvidence'
         foreach ($e in $events) {
-            if ($e.TimeCreated -gt (Get-Date) -and ($e.Id -in 111,163,809,908 -or ($e.Id -eq 153 -and (Get-ApTransition $e) -eq 'Available'))) {
-                return Result HOLD "Future-dated Autopilot evidence ($($e.Id), record $($e.RecordId)). Check clock and assignment."
+            if ($e.TimeCreated -gt (Get-Date) -and (Test-ItadApPositive $e)) {
+                return New-ItadApEventHold "Future-dated Autopilot evidence ($($e.Id), record $($e.RecordId)). Check clock and assignment." 'FuturePositive' $e $lookupHistory
             }
             $fresh=Test-FreshEvent $e $apBookmark $Boot
             if ($fresh -ne $previousFresh) {$dds.Clear()}
@@ -1133,10 +1234,11 @@ SLClose(context);
                         $outcome=Result 'REVIEW' 'No assigned/default profile (815). Device may remain registered; verify tenant release.'
                     }
                 }
-                809 {return Result 'HOLD' 'Assignment error (809). Route for registration review.'}
-                908 {return Result 'HOLD' 'Device identity mismatch (908). Route for registration review.'}
-                111 {return Result 'HOLD' 'Organization settings retrieved (111).'}
-                163 {return Result 'HOLD' 'Existing profile present (163).'}
+                703 {if (Test-ItadApPositive $e) {return New-ItadApEventHold "Nonempty DDS profile retrieved (703, record $($e.RecordId)). Verify tenant release." 'DdsProfileRetrieved' $e $lookupHistory}}
+                809 {return New-ItadApEventHold 'Assignment error (809). Route for registration review.' 'AssignmentError' $e $lookupHistory}
+                908 {return New-ItadApEventHold 'Device identity mismatch (908). Route for registration review.' 'IdentityMismatch' $e $lookupHistory}
+                111 {return New-ItadApEventHold 'Organization settings retrieved (111).' 'OrganizationSettings' $e $lookupHistory}
+                163 {return New-ItadApEventHold 'Existing profile present (163).' 'ExistingProfile' $e $lookupHistory}
                 153 {if ((Get-ApTransition $e) -eq 'Available') {$availableRecord=$e.RecordId; $availableActivity=[string]$e.ActivityId; $outcome=Result 'RECHECK' 'Deployment profile available (153).'}}
             }
         }
@@ -1161,11 +1263,18 @@ SLClose(context);
             $unattributed=$dds.Activity -eq 'unattributed' -and
             (-not $availableActivity -or $availableActivity -eq [string][guid]::Empty)
             if ($newLookup -or $sameActivity -or $unattributed) {
-                return Result REVIEW "Profile available (153, record $availableRecord) followed by empty DDS. Contradictory evidence. Restart connected and verify release."
+                $decisionReason='ContradictoryEvidence'
+                $lastProof=$lookupHistory.LatestCompleted
+                if ($lastProof.Empty -eq $dds.Empty -and $lastProof.ClearRecord -gt $availableRecord -and $lastProof.ClearRecord -lt $dds.Empty -and -not $tenantHint) {
+                    $decisionReason='ReleaseReview'
+                    $outcome=Result REVIEW "Earlier Available #$availableRecord; DDS cache cleared #$($lastProof.ClearRecord), then empty DDS #$($dds.Empty) completed. Apparent release transition; verify with lead."
+                } else {
+                    $outcome=Result REVIEW "Profile available (153, record $availableRecord) followed by empty DDS. Contradictory evidence. Restart connected and verify release."
+                }
             }
         }
-        if ($availableRecord) {
-            $hold=Result 'HOLD' "Deployment profile available (153, record $availableRecord)."
+        if ($availableRecord -and $decisionReason -notin 'ReleaseReview','ContradictoryEvidence') {
+            $hold=New-ItadApEventHold "Deployment profile available (153, record $availableRecord)." 'ProfileAvailableEvent' (@{RecordId=$availableRecord}) $lookupHistory
             $hold | Add-Member NoteProperty RetryAvailable (-not $tenantHint)
             return $hold
         }
@@ -1193,7 +1302,7 @@ SLClose(context);
             $outcome=Result RECHECK "TPM/profile availability failure (171/172, record $attestationRecord); restart connected if still unresolved. Fresh acquisition required."
         }
         $oobeRoute=$null
-        if ($outcome.State -in 'RECHECK','OK','EXPECTED') {
+        if ($outcome.State -in 'RECHECK','OK','EXPECTED','REVIEW') {
             $namingSeen=$false
             $earlyHint=$false
             $noProfileSeen=$false
@@ -1207,7 +1316,7 @@ SLClose(context);
                 $payload=($entry.Properties | ForEach-Object {$_.Value}) -join ' '
                 if (-not $oobeRoute) {$oobeRoute=Get-ItadOobeRouteSignal $entry}
                 if ($payload -match 'CommercialOOBE_Autopilot_Profile_Available') {
-                    return Result 'HOLD' 'OOBE detected an organization profile.'
+                    return New-ItadApEventHold 'OOBE detected an organization profile.' 'ShellOrganizationProfile' $entry $lookupHistory
                 }
                 if ($payload -match 'CommercialOOBE_Autopilot_Profile_Unavailable|No Autopilot profile available') {
                     # Shell observations are UI evidence, NOT a service result.
@@ -1241,14 +1350,32 @@ SLClose(context);
             $outcome=Result 'RECHECK' 'Autopilot event log read was incomplete; negative-looking evidence is insufficient.'
         }
         if ($tenantHint -and $outcome.State -notin 'HOLD','REVIEW') {
-            return Result 'REVIEW' 'Tenant metadata present; no corroborating profile decision.'
+            $outcome=Result 'REVIEW' 'Tenant metadata present; no corroborating profile decision.'
+            $decisionReason='TenantMetadata'
         }
         if ($forcedInvalid) {
             $outcome.Detail+=" Unexpected forced enrollment value ($forcedRaw); not treated as enabled."
         }
-        $olderPositive=@($events | Where-Object {(-not (Test-FreshEvent $_ $apBookmark $Boot)) -and ($_.Id -in 111,163,809,908 -or ($_.Id -eq 153 -and (Get-ApTransition $_) -eq 'Available'))} | Select-Object -Last 6 | ForEach-Object {@{Id=$_.Id;Record=$_.RecordId}})
+        $olderPositive=@($events | Where-Object {(-not (Test-FreshEvent $_ $apBookmark $Boot)) -and (Test-ItadApPositive $_)} | Select-Object -Last 6 | ForEach-Object {@{Id=$_.Id;Record=$_.RecordId}})
         if ($outcome.State -eq 'EXPECTED' -and $olderPositive.Count) {
-            $outcome=Result REVIEW "Earlier positive Autopilot evidence (record $($olderPositive[-1].Record)) conflicts with empty DDS. Verify cloud release or stale image."
+            $outcome=Result REVIEW "Earlier positive Autopilot evidence (record $($olderPositive[-1].Record)) followed by empty DDS #$($dds.Empty). Verify cloud release or stale image."
+            $decisionReason='ReleaseReview'
+        }
+        $lastProof=$lookupHistory.LatestCompleted
+        if ($outcome.State -in 'REVIEW','RECHECK' -and $lastProof -and $lookupHistory.LatestPositive -and
+            $lastProof.Empty -gt $lookupHistory.LatestPositive.Record -and $failedRecord -gt $lastProof.Complete) {
+            # A later failure does not erase history, but history cannot certify the current request.
+            if ($outcome.State -eq 'RECHECK') {
+                $outcome.State='REVIEW'
+                $decisionReason='ReleaseReviewAfterFailure'
+            }
+            $outcome.Detail+=" Earlier positive #$($lookupHistory.LatestPositive.Record); completed empty DDS #$($lastProof.Empty), then failure #$failedRecord. Cloud release unverified."
+        } elseif ($outcome.State -eq 'RECHECK' -and $lastProof -and $failedRecord -gt $lastProof.Complete) {
+            $decisionReason='LaterFailureAfterEmpty'
+            $outcome.Detail+=" Earlier completed empty DDS #$($lastProof.Empty); later failure #$failedRecord requires fresh evidence."
+        }
+        if ($decisionReason -eq 'ReleaseReview' -and $lookupHistory.CompletedAfterPositive -gt 0) {
+            $outcome.Detail+=" Retained completed empty sequences after last positive: $($lookupHistory.CompletedAfterPositive) (DDS clears: $($lookupHistory.DistinctClearsAfterPositive))."
         }
         if ($dds.Empty -and -not $completeSet -and $outcome.State -eq 'RECHECK') {
             $outcome.Detail+=" Empty DDS #$($dds.Empty) lacks an ordered retrieval/state/completion sequence."
@@ -1258,6 +1385,10 @@ SLClose(context);
         }
         # Non-sensitive evidence identifiers for an optional QA receipt.
         $outcome | Add-Member NoteProperty Evidence ([pscustomobject]@{
+            Reason=$decisionReason
+            LocalPolicy=$localDiag
+            LookupHistory=$lookupHistory
+            AvailableRecord=$availableRecord
             ServiceOutcomeRecord=$(if ($outcome.State -eq 'OK') {$serviceOutcomeRecord} else {$null})
             DdsScope=$scope
             OobeRoute=$oobeRoute
@@ -1311,7 +1442,8 @@ SLClose(context);
         $inOobe=$sessionLabel -in 'OOBE (Windows setup API)','OOBE likely (fallback)'
         if ($ap.State -in 'HOLD','REVIEW') {$flow.Evidence=''}
         elseif (-not $inOobe -and (Test-AutopilotPass $ap)) {
-            $ap=Result 'RECHECK' "OOBE session unconfirmed. $sessionLabel. Earlier negative evidence is not a current OOBE verdict."
+            $ap.State='RECHECK'
+            $ap.Detail="OOBE session unconfirmed. $sessionLabel. Earlier negative evidence is not a current OOBE verdict. "+$ap.Detail
         }
         if (Test-AutopilotPass $ap) {
             $cacheConflict=Get-DdsTenantConflict
@@ -1333,6 +1465,7 @@ SLClose(context);
             $ap.Detail='Autopilot service infrastructure unavailable. '+$ap.Detail
         }
         $ap | Add-Member NoteProperty InOobe $inOobe
+        $ap | Add-Member NoteProperty SetupContext $sessionLabel
         Add-ItadTrace 'Autopilot' (Get-ItadObservation $ap)
         return $ap
     }
@@ -1707,7 +1840,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                 $reg.Status='Present'
                 $reg.ChildCount=$key.SubKeyCount
                 foreach ($n in $key.GetValueNames()) {
-                    if ($n -in 'OOBEInProgress','SystemSetupInProgress','SetupPhase','SetupType','OOBEInProgressFlag','SkipMachineOOBE','SkipUserOOBE','OOBECompleted','HideEULAPage','CloudAssignedForcedEnrollment','CloudAssignedOobeConfig','CloudAssignedDomainJoinMethod','CloudAssignedDeviceName','CloudAssignedTenantId','CloudAssignedTenantDomain','TenantMatched','IsAutopilotDisabled','CloudAssignedMdmId','ProfileAvailable','DeploymentProfileName','ImageState') {
+                    if ($n -in 'OOBEInProgress','SystemSetupInProgress','SetupPhase','SetupType','OOBEInProgressFlag','SkipMachineOOBE','SkipUserOOBE','OOBECompleted','HideEULAPage','CloudAssignedForcedEnrollment','CloudAssignedOobeConfig','CloudAssignedDomainJoinMethod','CloudAssignedDeviceName','CloudAssignedTenantId','CloudAssignedTenantDomain','TenantMatched','IsAutopilotDisabled','CloudAssignedMdmId','ProfileAvailable','DeploymentProfileName','isForcedEnrollmentEnabled','ImageState') {
                         $v=$key.GetValue($n,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
                         if ($n -eq 'ImageState' -and $v -cmatch '^IMAGE_STATE_[A-Z_]+$') {$reg.Values[$n]=[string]$v}
                         elseif ($n -notmatch 'TenantId|Domain$|DeviceName|ProfileName|MdmId' -and $v -is [int]) {$reg.Values[$n]=$v}
@@ -1805,7 +1938,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $ev=$Meta.AutopilotEvidence
         $mask=Convert-ItadMask $diag.CloudAssignedOobeConfig
         $lines=[Collections.Generic.List[string]]::new()
-        $lines.Add("AP85 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
+        $lines.Add("AP86 $($Meta.Serial) b$($Meta.Build) QA=$($Meta.Checks.Autopilot) | $Context")
         $lines.Add("UTC $(Format-ItadTime $Meta.CaptureUtc) boot $(Format-ItadTime $Meta.LastBootUtc) tz=$($State.UtcOffsetMinutes)m W32=$Service")
         if ($Meta.Clock) {
             $c=$Meta.Clock
@@ -1839,6 +1972,15 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         if ($ev.DdsRecords) {
             $d=$ev.DdsRecords
             $lines.Add("DDS ordered=$($d.Ordered) E#$($d.Empty) S#$($d.Saved) R#$($d.Retrieved) N#$($d.NotProvisioned) C#$($d.Complete)")
+        }
+        if ($ev.LocalPolicy) {
+            $lp=$ev.LocalPolicy
+            $lines.Add("LOCAL P=$($ev.PolicyCacheAvailability) Forced=$($lp.ForcedEnrollment) Tenant=$($lp.TenantPresent) residual Name=$($lp.ProfileNamePresent) MDM=$($lp.MdmIdPresent) auxF=$($lp.AuxiliaryForcedFlag)")
+        }
+        if ($ev.LookupHistory) {
+            $h=$ev.LookupHistory;$p=$h.LatestCompleted
+            $lines.Add("HIST $($ev.Reason) pos#$($h.LatestPositive.Record) 703#$($h.LastDdsProfileRecord) E#$($p.Empty) R#$($p.Retrieved) N#$($p.NotProvisioned) C#$($p.Complete) fail#$($h.LatestFailure.Record)")
+            $lines.Add("DDS hist n=$($h.CompletedCount) afterPos=$($h.CompletedAfterPositive) clears=$($h.DistinctClearsAfterPositive) | $($p.Scope)")
         }
         if ($ev.OobeRoute) {$lines.Add("Shell path $($ev.OobeRoute.Kind) #$($ev.OobeRoute.Record) (observed)")}
         $jumps=@()
@@ -1881,12 +2023,16 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             }
             $hint=(@($item.Signals) -join ' ') -replace 'ProfileState_','' -replace 'DdsZtdPolicyManager','DDS'
             if ($names.ContainsKey($id)) {$hint=$names[$id]+' '+(@($item.Signals | Where-Object {$_ -match '^0x'}) -join ' ')}
+            if ($id -eq 703 -and $item.Signals -contains 'DdsZtdPolicyManager') {$hint='DDS nonempty profile'}
+            if ($id -eq 704 -and $item.Signals -contains 'TagPolicyManager') {$hint='TAG empty (not DDS)'}
+            if ($id -eq 705 -and $item.Signals -contains 'DdsZtdPolicyManager') {$hint='DDS cache cleared'}
+            elseif ($id -eq 705 -and $item.Signals -contains 'TagPolicyManager') {$hint='TAG cache cleared'}
             if ($item.Transition) {$hint="to $($item.Transition)"}
             if ($item.PolicyName) {$hint="$($item.PolicyName) $($item.PolicyValue)"}
             if ($item.MessageUnavailable) {$hint+=' [message unavailable]'}
             '{0} {1,5} {2} {3,4} a{4,-2} {5}' -f $mark,$item.Record,(Format-ItadTime $item.Utc),$id,$group,$hint.Trim()
         })
-        $keyEvents=@(for ($i=0;$i -lt $all.Count;$i++) {if ($all[$i].Event -in 111,153,160,161,162,163,170,171,172,314,704,705,753,807,809,815,826,908) {$events[$i]}})
+        $keyEvents=@(for ($i=0;$i -lt $all.Count;$i++) {if ($all[$i].Event -in 111,153,160,161,162,163,170,171,172,314,703,704,705,753,807,809,815,826,908) {$events[$i]}})
         if (-not $keyEvents.Count) {$keyEvents=$events}
         $headCount=$lines.Count
         $lines.AddRange([string[]]@($keyEvents | Select-Object -Last 7))
@@ -1934,7 +2080,7 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
                     $display=@($display | Select-Object -First $head)+@($display | Select-Object -Last ($limit-$head))
                 }
                 foreach ($line in $display) {
-                    $color=if ($line -match '^AP85|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
+                    $color=if ($line -match '^AP86|^LOG ') {'Cyan'} elseif ($line -match 'download failed|clock skew|reversal|mismatch|conflict=True') {'Yellow'} else {'Gray'}
                     if ($line.Length -gt $screenWidth) {$line=$line.Substring(0,$screenWidth-3)+'...'}
                     Write-Host $line -ForegroundColor $color
                 }
@@ -2075,6 +2221,8 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             FirstPositive=$firstPositive
             LastPositive=$lastPositive
             TagEmptyCount=$tagEmpty.Count;DdsEmptyCount=$ddsEmpty.Count;Dds703Count=$ddsProfile.Count
+            FirstDdsProfile=$(& $stamp ($ddsProfile | Select-Object -First 1))
+            LastDdsProfile=$(& $stamp ($ddsProfile | Select-Object -Last 1))
             Scope='Retained exported records, ordered by record ID. Device clock may have changed. Not original QA verdict or cloud assignment history.'
         }
     }
@@ -2106,16 +2254,16 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
             $checks.Services=$platformCheck.State
             $checks.Image=if ($qaSession.ImageConcern) {'RECHECK'} else {'Not fully verified'}
             $summary=[ordered]@{
-                RecommendedAction=(Get-ItadCurrentRecommendation $DecisionAp $DecisionPass);AutopilotHistory=$apHistory
+                RecommendedAction=(Get-ItadCurrentRecommendation $DecisionAp $DecisionPass);AutopilotHistory=$apHistory;Privilege=$qaSession.Privilege;SetupContext=$DecisionAp.SetupContext
                 FormFactor=$shape;Firmware=$firmware;TPM=$tpmCheck
-                Schema=2;Revision='1.0.43-r85';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
+                Schema=2;Revision='1.0.44-r86';Serial=$tag;Model=$sys.Model;Manufacturer=$sys.Manufacturer;Cpu=$cpu.Name;RamBytes=$sys.TotalPhysicalMemory;Windows=$os.Caption;Build=$os.BuildNumber;Bios=$bios.SMBIOSBIOSVersion
                 Session=$qaSession.Id;Export=$qaSession.Exports;StartedUtc=$qaSession.Start;CaptureUtc=$stamp.ToString('o');Stage=$Stage;Verdict=$verdict;Storage=[regex]::Match([string]$inventory.Detail,'[0-9,.]+ GiB storage').Value
                 LastBootUtc=$(if ($os.LastBootUpTime) {$os.LastBootUpTime.ToUniversalTime().ToString('o')} else {$null})
                 Checks=$checks;SkippedChecks=@($qaSession.SkippedChecks);Oobe=$DecisionAp.InOobe;PersonalScreenObserved=[bool]$flow.Evidence;AutopilotEvidence=$DecisionAp.Evidence;LocalManagement=$management.Evidence;WifiEvidence=$w.Evidence
                 Clock=$qaSession.Clock;ApBookmark=$apBookmark;ShellBookmark=$shellBookmark;Events=$coverage;TraceErrors=$qaSession.Errors;DriverRestart=[bool]$benchDriverRestart
                 Scope='Local bench evidence only. Cloud deregistration and shipment are unverified. Times use the device clock.'
             }
-            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r85","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
+            $notes=@("ITAD QA   $tag   $($sys.Model)","$verdict   $Stage   $($summary.CaptureUtc)","Session $($qaSession.Id)   Export $($qaSession.Exports)   r86","$($os.Caption) $($os.BuildNumber)   $($cpu.Name)   $([math]::Round($sys.TotalPhysicalMemory/1GB,1)) GiB RAM",'')
             $notes+="NEXT | $($summary.RecommendedAction.Text)"
             if ($apHistory.FirstPositive) {$notes+="First retained positive AP evidence: record #$($apHistory.FirstPositive.Record), event $($apHistory.FirstPositive.Event), $($apHistory.FirstPositive.Utc) (device clock)."}
             $notes+="AP history: $($apHistory.Retained) retained; $($apHistory.PositiveEvidenceCount) positive indicators; Tag empty $($apHistory.TagEmptyCount); DDS empty $($apHistory.DdsEmptyCount)."
@@ -2183,10 +2331,10 @@ public static extern void NetFreeAadJoinInformation(IntPtr joinInfo);
         $safeSerial=[regex]::Replace($BiosSerial,'[^A-Za-z0-9_-]','_')
         $safeSerial=$safeSerial.Substring(0,[Math]::Min($safeSerial.Length,64))
         $receipt=[ordered]@{
-            Schema=1; Revision='1.0.43-r85'; Utc=[datetime]::UtcNow.ToString('o')
+            Schema=1; Revision='1.0.44-r86'; Utc=[datetime]::UtcNow.ToString('o')
             Serial=$BiosSerial; Model=$SystemModel; OsBuild=$OsBuild
             LastBootUtc=$(if ($Boot) {$Boot.ToUniversalTime().ToString('o')} else {$null})
-            Stage=$Stage; SkippedChecks=@($qaSession.SkippedChecks); Verdict=$(if ($Pass) {'PASS'} else {'HOLD'})
+            Stage=$Stage; Privilege=$qaSession.Privilege; SetupContext=$Ap.SetupContext; SkippedChecks=@($qaSession.SkippedChecks); Verdict=$(if ($Pass) {'PASS'} else {'HOLD'})
             Inventory=$Inventory.State; Activation=$License.State; Autopilot=$Ap.State
             RecommendedAction=(Get-ItadCurrentRecommendation $Ap $Pass $Wifi $Bt)
             AutopilotEvidence=$Ap.Evidence; LocalManagement=$Management.State; LocalManagementEvidence=$Management.Evidence
@@ -3913,7 +4061,7 @@ public sealed class WuCallback71 : IWuCallback71 {
         $tag=$tag.Substring(0,[Math]::Min(64,$tag.Length))
         $base='{0}_OOBE_TRACE_{1}_{2}_{3}' -f $tag,$stamp.ToString('yyyyMMdd_HHmmssZ'),$Meta.Id.Substring(0,12),([guid]::NewGuid().ToString('N').Substring(0,6))
         $readme=@"
-ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r85
+ITAD OOBE experiment | $($Meta.Serial) | $($Meta.Id) | r86
 This is diagnostic evidence, not a QA pass or cloud release certificate.
 Order within one event channel by Epoch and Record, not UTC.
 Within a segment use ElapsedMs. Across segments compare boot, event records and manual markers.
@@ -3936,7 +4084,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
             $root=Get-OobeTraceRoot
             while ($true) {
                 $meta=Read-OobeTraceJson $root 'meta.json'
-                Show-ItadSection 'OOBE TRACE / LAB MODE r85'
+                Show-ItadSection 'OOBE TRACE / LAB MODE r86'
                 Write-Host '  Observe setup normally. This does not run activation, sync time, or change provisioning.'
                 if (-not $meta) {
                     Write-Host '  [S] Start from current screen    [Enter] Exit'
@@ -3947,7 +4095,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                     $full=(Read-Host '  Full forensic capture? [Y/n]') -ne 'n'
                     if ([IO.Directory]::Exists($root) -and @([IO.Directory]::EnumerateFileSystemEntries($root)).Count) {throw 'Existing incomplete trace folder; inspect before starting another.'}
                     [void][IO.Directory]::CreateDirectory($root)
-                    $meta=[ordered]@{Schema=1;Revision='r85';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
+                    $meta=[ordered]@{Schema=1;Revision='r86';Id=[guid]::NewGuid().ToString('N');Serial=$identity.Serial;Model=$identity.Model;Manufacturer=$identity.Manufacturer;Build=$identity.Build;StartedUtc=[datetime]::UtcNow.ToString('o');BootUtc=$identity.BootUtc;FullEvents=$full}
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'meta.json')) $meta
                     Write-OobeTraceJson ([IO.Path]::Combine($root,'navigation.json')) (Get-OobeTraceNavigation)
                     Add-OobeTraceMarker $root 'Start' 'Start'
@@ -4037,11 +4185,12 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
         return
     }
     $qaSession=@{Id=[guid]::NewGuid().ToString('N');Start=[datetime]::UtcNow.ToString('o');Timer=[Diagnostics.Stopwatch]::StartNew();Rows=[Collections.Generic.List[string]]::new();Errors=0;Exports=0;Used=$false;SkippedChecks=@();Integrity=@();ImageConcern=$false}
+    $qaSession.Privilege=Get-ItadPrivilegeStatus
     $benchDriverRestart=$false
     $apBookmark=Get-Bookmark 'Microsoft-Windows-ModernDeployment-Diagnostics-Provider/Autopilot'
     $shellLog='Microsoft-Windows-Shell-Core/Operational'
     $shellBookmark=Get-Bookmark $shellLog
-    Add-ItadTrace 'Start' @{Session=$qaSession.Id;ApBookmark=$apBookmark;ShellBookmark=$shellBookmark;State=(Get-ItadState)}
+    Add-ItadTrace 'Start' @{Session=$qaSession.Id;Privilege=$qaSession.Privilege;ApBookmark=$apBookmark;ShellBookmark=$shellBookmark;State=(Get-ItadState)}
     $expectOnboardRadios = $null
     $activation = $null
     $attemptId=''
@@ -4057,7 +4206,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
     $inventory=$null
     $shape=[pscustomobject]@{Kind='Unknown';Portable=$false}
     $managementWorker=$null
-    Write-Host '  ITAD  /  BENCH QA    1.0.43 (r85)    Checking hardware and setup...' -ForegroundColor Cyan
+    Write-Host '  ITAD  /  BENCH QA    1.0.44 (r86)    Checking hardware and setup...' -ForegroundColor Cyan
     try {
         while ($true) {
             $qaSession.SkippedChecks=@()
@@ -4336,7 +4485,7 @@ An unclosed segment can mean reboot, abrupt termination or power loss. Consult S
                 } $benchDriverRestart
             } catch {$servicing=Result RECHECK 'Servicing status unavailable.'}
             $benchPass=Test-BenchPass $inventory $license $ap $w $b $management $benchDriverRestart
-            if (-not (Test-ItadHealthGate $qaSession.SkippedChecks $firmware $tpmCheck $platformCheck $qaSession.ImageConcern)) {$benchPass=$false}
+            if (-not (Test-ItadHealthGate $qaSession.SkippedChecks $firmware $tpmCheck $platformCheck $qaSession.ImageConcern) -or -not (Test-ItadPrivilegeGate $qaSession.Privilege)) {$benchPass=$false}
             Show-ItadBench
             $traceState=$null
             if (-not @($qaSession.SkippedChecks | Where-Object {$_}).Count) {$traceState=Get-ItadState}
